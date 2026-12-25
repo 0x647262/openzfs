@@ -3345,9 +3345,15 @@ zfs_parent(struct vnode *vp)
 	if (vp == NULL)
 		return (NULL);
 
-	/* easy, do we have it? */
+	/*
+	 * easy, do we have it? Unless a rollback removed that directory and
+	 * left us. While the file system is suspended neither has an SA
+	 * handle, and the lookup below could not read ours: keep it then.
+	 */
 	dvp = vnode_parent(vp);
-	if (dvp != NULL) {
+	if (dvp != NULL && VTOZ(dvp) != NULL &&
+	    (zfsctl_is_node(VTOZ(dvp)) || zfs_verify_zp(VTOZ(dvp)) == 0 ||
+	    VTOZ(vp) == NULL || zfs_verify_zp(VTOZ(vp)) != 0)) {
 		if (VN_HOLD(dvp) == 0)
 			return (dvp);
 		else
@@ -3983,10 +3989,14 @@ set_file_endoffile_information_impl(PDEVICE_OBJECT DeviceObject,
 	    end_of_file.QuadPart,
 	    (int)advance_only);
 
-	if ((error = zfs_enter(zfsvfs, FTAG)) != 0)
-		return (error);
+	if (!VTOZ(vp))
+		return (STATUS_INVALID_PARAMETER);
 
-	if (!VTOZ(vp) || VN_HOLD(vp) != 0) {
+	/* The dispatcher does not stay entered for a resize, verify here. */
+	if (zfs_enter_verify_zp(zfsvfs, VTOZ(vp), FTAG) != 0)
+		return (STATUS_FILE_INVALID);
+
+	if (VN_HOLD(vp) != 0) {
 		zfs_exit(zfsvfs, FTAG);
 		return (STATUS_INVALID_PARAMETER);
 	}
@@ -7561,9 +7571,23 @@ fsctl_set_zero_data(PDEVICE_OBJECT DeviceObject, PIRP Irp,
 		goto end;
 	}
 
+	/*
+	 * Entered only after the flush above, which can wait for paging
+	 * writes. Rename, link and disposition take FileHeader.Resource while
+	 * the dispatcher has them entered, so give it up to enter.
+	 * PagingIoResource stays: no write can dirty the cache in between.
+	 */
+	ExReleaseResourceLite(vp->FileHeader.Resource);
+	int gone = zfs_enter_verify_zp(zp->z_zfsvfs, zp, FTAG);
+	ExAcquireResourceExclusiveLite(vp->FileHeader.Resource, TRUE);
+	if (gone != 0) {
+		Status = STATUS_FILE_INVALID;
+		goto end;
+	}
 	Status = zfs_freesp(zp, fzdi->FileOffset.QuadPart,
 	    fzdi->BeyondFinalZero.QuadPart - fzdi->FileOffset.QuadPart,
 	    O_RDWR, TRUE);
+	zfs_exit(zp->z_zfsvfs, FTAG);
 
 	BOOLEAN purged = CcPurgeCacheSection(FileObject->SectionObjectPointer,
 	    &fzdi->FileOffset,

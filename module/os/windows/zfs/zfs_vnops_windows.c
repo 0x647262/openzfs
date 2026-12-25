@@ -5772,7 +5772,12 @@ fsctl_offload_write(PDEVICE_OBJECT DeviceObject, PIRP Irp,
 	if (in.TransferOffset + copy_len > tok.src_length)
 		copy_len = tok.src_length - in.TransferOffset;
 
-	err = zfs_zget(zfsvfs, tok.z_id, &src_zp);
+	/* A rollback must not replace the objset under zfs_zget(). */
+	err = zfs_enter(zfsvfs, FTAG);
+	if (err == 0) {
+		err = zfs_zget(zfsvfs, tok.z_id, &src_zp);
+		zfs_exit(zfsvfs, FTAG);
+	}
 	if (err != 0)
 		return (STATUS_INVALID_PARAMETER);
 
@@ -8689,16 +8694,11 @@ delete_entry(PDEVICE_OBJECT DeviceObject, PIRP Irp, PIO_STACK_LOCATION IrpSp,
 	if (zp->z_is_ctldir)
 		return (STATUS_SUCCESS);
 
-	// find parent and hold.
+	/* Hold the parent; without one it is looked up further down. */
 	if (parent_vp != NULL) {
 		VERIFY0(VN_HOLD(parent_vp));
 		dvp = parent_vp;
-	} else {
-		dvp = zfs_parent(vp);
 	}
-
-	if (dvp == NULL)
-		return (STATUS_INSTANCE_NOT_AVAILABLE);
 
 	// Unfortunately, filename is littered with "\", clean it up,
 	// or search based on ID to get name?
@@ -8713,7 +8713,8 @@ delete_entry(PDEVICE_OBJECT DeviceObject, PIRP Irp, PIO_STACK_LOCATION IrpSp,
 
 	if (error != STATUS_SUCCESS &&
 	    error != STATUS_SOME_NOT_MAPPED) {
-		VN_RELE(dvp);
+		if (dvp != NULL)
+			VN_RELE(dvp);
 		VN_RELE(vp);
 		dprintf("%s: some illegal characters\n", __func__);
 		return (STATUS_INVALID_PARAMETER); // test.exe
@@ -8769,8 +8770,29 @@ delete_entry(PDEVICE_OBJECT DeviceObject, PIRP Irp, PIO_STACK_LOCATION IrpSp,
 		}
 	}
 
+	/*
+	 * A rollback or receive can have removed the file, and its name may be
+	 * another's by now. Entered only here, not across the Cache Manager.
+	 */
+	int gone = zfs_enter_verify_zp(zfsvfs, zp, FTAG);
+
+	/* Only here: the lookup reads the SA handle of a live file. */
+	if (gone == 0 && dvp == NULL) {
+		dvp = zfs_parent(vp);
+		if (dvp == NULL) {
+			zfs_exit(zfsvfs, FTAG);
+			return (STATUS_INSTANCE_NOT_AVAILABLE);
+		}
+	}
+
 	VN_RELE(vp);
 	vp = NULL;
+
+	if (gone != 0) {
+		if (dvp != NULL)
+			VN_RELE(dvp);
+		return (STATUS_FILE_INVALID);
+	}
 
 	/*
 	 * Use a kernel credential (uid=0) for the ZFS-level delete.  Windows
@@ -8794,6 +8816,7 @@ delete_entry(PDEVICE_OBJECT DeviceObject, PIRP Irp, PIO_STACK_LOCATION IrpSp,
 		error = zfs_remove(VTOZ(dvp), finalname, &kcr, 0);
 
 	}
+	zfs_exit(zfsvfs, FTAG);
 
 	if (error == ENOTEMPTY)
 		error = STATUS_DIRECTORY_NOT_EMPTY;
@@ -9391,6 +9414,22 @@ zfs_fileobject_cleanup(PDEVICE_OBJECT DeviceObject, PIRP Irp,
 	 */
 
 	/*
+	 * A rollback or receive can have removed the file, there is nothing
+	 * to delete then. Every file looks removed while the file system is
+	 * suspended, so wait that out. Each removal checks again where it
+	 * holds the lock.
+	 */
+	if ((need_delete || need_hardlink_delete) &&
+	    zp != NULL && !zfsctl_is_node(zp)) {
+		if (zfs_enter_verify_zp(zp->z_zfsvfs, zp, FTAG) == 0) {
+			zfs_exit(zp->z_zfsvfs, FTAG);
+		} else {
+			need_delete = B_FALSE;
+			need_hardlink_delete = B_FALSE;
+		}
+	}
+
+	/*
 	 * We need to disconnect the parent first, since it is holding a
 	 * dvp->usecount while parent is referenced. If we do not, then
 	 * calling zfs_rmdir() will return ENOTEMPTY.
@@ -9530,8 +9569,14 @@ zfs_fileobject_cleanup(PDEVICE_OBJECT DeviceObject, PIRP Irp,
 			    FILE_NOTIFY_CHANGE_FILE_NAME,
 			    FILE_ACTION_REMOVED);
 			VERIFY0(VN_HOLD(dvp));
-			int hl_err = zfs_remove(VTOZ(dvp),
-			    hl_name, NULL, 0);
+			/* After a rollback the name can be another file's. */
+			int hl_err = zfs_enter_verify_zp(zp->z_zfsvfs, zp,
+			    FTAG);
+			if (hl_err == 0) {
+				hl_err = zfs_remove(VTOZ(dvp),
+				    hl_name, NULL, 0);
+				zfs_exit(zp->z_zfsvfs, FTAG);
+			}
 			VN_RELE(dvp);
 			dvp = NULL;
 			if (hl_err != 0)
@@ -10986,6 +11031,89 @@ zfs_revert_reparsed_case(PIRP Irp)
 }
 
 /*
+ * The znode a request is going to read or change, or NULL if the dispatcher
+ * has nothing to check. CLEANUP and CLOSE must always run, zfs_read() and
+ * zfs_write() check for themselves.
+ *
+ * *stay says to run the handler inside zfs_enter(), so the object can not be
+ * removed under it. Not where the handler flushes, purges or waits for the
+ * Cache Manager: a paging write it waits for would block behind a rollback,
+ * which waits for us. Those handlers enter where they use the object.
+ */
+static znode_t *
+zfs_request_znode(PIO_STACK_LOCATION IrpSp, boolean_t *stay)
+{
+	PFILE_OBJECT fo = IrpSp->FileObject;
+	znode_t *zp;
+
+	*stay = B_TRUE;
+	switch (IrpSp->MajorFunction) {
+	case IRP_MJ_CREATE:
+		/* A relative open works from the related file. */
+		if (fo != NULL)
+			fo = fo->RelatedFileObject;
+		*stay = B_FALSE;
+		break;
+	case IRP_MJ_FLUSH_BUFFERS:
+		*stay = B_FALSE;
+		break;
+	case IRP_MJ_SET_INFORMATION:
+		switch (IrpSp->Parameters.SetFile.FileInformationClass) {
+		case FileAllocationInformation:
+		case FileEndOfFileInformation:
+		case FileValidDataLengthInformation:
+			*stay = B_FALSE;
+			break;
+		default:
+			break;
+		}
+		break;
+	case IRP_MJ_FILE_SYSTEM_CONTROL:
+		switch (IrpSp->Parameters.FileSystemControl.FsControlCode) {
+		/* These use no SA handle, and end a break in progress. */
+		case FSCTL_REQUEST_OPLOCK:
+		case FSCTL_REQUEST_OPLOCK_LEVEL_1:
+		case FSCTL_REQUEST_OPLOCK_LEVEL_2:
+		case FSCTL_REQUEST_BATCH_OPLOCK:
+		case FSCTL_REQUEST_FILTER_OPLOCK:
+		case FSCTL_OPBATCH_ACK_CLOSE_PENDING:
+		case FSCTL_OPLOCK_BREAK_ACK_NO_2:
+		case FSCTL_OPLOCK_BREAK_ACKNOWLEDGE:
+		case FSCTL_OPLOCK_BREAK_NOTIFY:
+			return (NULL);
+		case FSCTL_SET_ZERO_DATA:
+		case FSCTL_DUPLICATE_EXTENTS_TO_FILE:
+		case FSCTL_DUPLICATE_EXTENTS_TO_FILE_EX:
+		case FSCTL_QUERY_ALLOCATED_RANGES:
+		case FSCTL_OFFLOAD_WRITE:
+		case ZFS_IOC_REWRITE:
+			*stay = B_FALSE;
+			break;
+		default:
+			break;
+		}
+		break;
+	case IRP_MJ_QUERY_INFORMATION:
+	case IRP_MJ_DIRECTORY_CONTROL:
+	case IRP_MJ_QUERY_EA:
+	case IRP_MJ_SET_EA:
+	case IRP_MJ_SET_SECURITY:
+		break;
+	default:
+		return (NULL);
+	}
+
+	if (fo == NULL || fo->FsContext == NULL)
+		return (NULL);
+	zp = VTOZ((vnode_t *)fo->FsContext);
+
+	/* The .zfs nodes never have an SA handle. */
+	if (zp == NULL || zfsctl_is_node(zp))
+		return (NULL);
+	return (zp);
+}
+
+/*
  * This is the main FileSystem IOCTL handler. This is where the filesystem
  * vnops happen and we handle everything with files and directories in ZFS.
  */
@@ -11003,6 +11131,7 @@ _Function_class_(DRIVER_DISPATCH)
 
 	mount_t *zmo = DeviceObject->DeviceExtension;
 	VERIFY(zmo->type == MOUNT_TYPE_VCB || zmo->type == MOUNT_TYPE_VSS);
+	zfsvfs_t *entered = NULL;
 
 	dprintf("  %s: enter: major %d: minor %d: %s fsDO fo %p Vpb %lu\n",
 	    __func__, IrpSp->MajorFunction, IrpSp->MinorFunction,
@@ -11095,6 +11224,30 @@ _Function_class_(DRIVER_DISPATCH)
 		Irp->IoStatus.Information = 0;
 		Status = STATUS_FILE_FORCED_CLOSED;
 		goto fs_dispatch_done;
+	}
+
+	/*
+	 * A rollback or receive can remove the object behind an open handle,
+	 * its znode has no SA handle afterwards. Fail such a request.
+	 */
+	boolean_t stay;
+	znode_t *request_zp = zfs_request_znode(IrpSp, &stay);
+	if (request_zp != NULL) {
+		if (zfs_enter(request_zp->z_zfsvfs, FTAG) != 0) {
+			Irp->IoStatus.Information = 0;
+			Status = STATUS_VOLUME_DISMOUNTED;
+			goto fs_dispatch_done;
+		}
+		entered = request_zp->z_zfsvfs;
+		if (zfs_verify_zp(request_zp) != 0) {
+			Irp->IoStatus.Information = 0;
+			Status = STATUS_FILE_INVALID;
+			goto fs_dispatch_done;
+		}
+		if (!stay) {
+			zfs_exit(entered, FTAG);
+			entered = NULL;
+		}
 	}
 
 	switch (IrpSp->MajorFunction) {
@@ -11659,6 +11812,9 @@ _Function_class_(DRIVER_DISPATCH)
 	}
 
 fs_dispatch_done:
+	if (entered != NULL)
+		zfs_exit(entered, FTAG);
+
 	/* If we held the vp above, release it now. */
 	if (hold_vp != NULL) {
 		VN_RELE(hold_vp);
@@ -12324,6 +12480,19 @@ fastio_write(PFILE_OBJECT FileObject, PLARGE_INTEGER FileOffset,
 	return (ret);
 }
 
+/*
+ * For fast I/O, which can not fail a request: has a rollback or receive taken
+ * the object away, or suspended the file system? The IRP path then looks
+ * again under a lock.
+ */
+static boolean_t
+zfs_is_removed(vnode_t *vp)
+{
+	znode_t *zp = VTOZ(vp);
+
+	return (zp != NULL && !zfsctl_is_node(zp) && zfs_verify_zp(zp) != 0);
+}
+
 // It would perhaps be re-use the query_basic_info() call above, if some of the
 // IrpSp is moved out of it.
 static BOOLEAN __stdcall
@@ -12336,7 +12505,8 @@ fastio_query_basic_info(PFILE_OBJECT FileObject, BOOLEAN wait,
 	dprintf("%s: \n", __func__);
 
 	if (!FileObject || !FileObject->FsContext ||
-	    !FileObject->FsContext2) {
+	    !FileObject->FsContext2 ||
+	    zfs_is_removed(FileObject->FsContext)) {
 		return (FALSE);
 	}
 
@@ -12375,7 +12545,8 @@ fastio_query_standard_info(PFILE_OBJECT FileObject,
 	dprintf("%s: \n", __func__);
 
 	if (!FileObject || !FileObject->FsContext ||
-	    !FileObject->FsContext2) {
+	    !FileObject->FsContext2 ||
+	    zfs_is_removed(FileObject->FsContext)) {
 		return (FALSE);
 	}
 
