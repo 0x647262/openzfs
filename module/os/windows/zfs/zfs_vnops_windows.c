@@ -5126,6 +5126,59 @@ fsctl_errno_to_status(int error)
 	}
 }
 
+/*
+ * Drop the cached pages of a range which changes below the Cache Manager.
+ * The caller has flushed them. Fails if the file is mapped.
+ */
+static BOOLEAN
+zfs_win_purge_range(struct vnode *vp, uint64_t offset, uint64_t length)
+{
+	LARGE_INTEGER start = { .QuadPart = offset };
+
+	/* A length of 0 reaches to the end of the file. */
+	return (CcPurgeCacheSection(&vp->SectionObjectPointers, &start,
+	    length > MAXULONG ? 0 : (ULONG)length, FALSE));
+}
+
+/*
+ * zfs_clone_range() wrote into the DMU: give the FCB the new end of file,
+ * and drop what was read into the cache while the clone ran.
+ */
+static void
+zfs_win_cloned_range(PFILE_OBJECT FileObject, uint64_t offset, uint64_t length)
+{
+	struct vnode *vp = FileObject->FsContext;
+	znode_t *zp = VTOZ(vp);
+
+	/* The size changes under PagingIoResource, as for a write. */
+	ExAcquireResourceExclusiveLite(vp->FileHeader.PagingIoResource, TRUE);
+
+	if (zp->z_size > (uint64_t)vp->FileHeader.FileSize.QuadPart) {
+		vp->FileHeader.AllocationSize.QuadPart =
+		    P2ROUNDUP(zp->z_size, zp->z_blksz);
+		vp->FileHeader.FileSize.QuadPart = zp->z_size;
+		vp->FileHeader.ValidDataLength.QuadPart = zp->z_size;
+
+		if (CcIsFileCached(FileObject)) {
+			CC_FILE_SIZES ccfs;
+
+			ccfs.AllocationSize = vp->FileHeader.AllocationSize;
+			ccfs.FileSize = vp->FileHeader.FileSize;
+			ccfs.ValidDataLength = vp->FileHeader.ValidDataLength;
+			try {
+				CcSetFileSizes(FileObject, &ccfs);
+			} except(EXCEPTION_EXECUTE_HANDLER) {
+				dprintf("CcSetFileSizes threw exception "
+				    "%08lx\n", GetExceptionCode());
+			}
+		}
+	}
+
+	ExReleaseResourceLite(vp->FileHeader.PagingIoResource);
+
+	(void) zfs_win_purge_range(vp, offset, length);
+}
+
 NTSTATUS
 duplicate_extents_to_file(PDEVICE_OBJECT DeviceObject, PIRP Irp,
     PIO_STACK_LOCATION IrpSp, boolean_t extended)
@@ -5248,12 +5301,45 @@ duplicate_extents_to_file(PDEVICE_OBJECT DeviceObject, PIRP Irp,
 	 *    uint64_t *outoffp, uint64_t *lenp, cred_t *cr)
 	 */
 
-	/* Cloned blocks come from the DMU, so push cached writes into it. */
-	zfs_win_flush_file(sourcefo);
-	zfs_win_flush_file(FileObject);
+	/*
+	 * Cloned blocks come from the DMU, so push cached writes into it.
+	 * A failed flush would clone old data, or leave destination pages
+	 * for the purge below to discard.
+	 */
+	IO_STATUS_BLOCK iosb = { 0 };
+	if (sourcefo->SectionObjectPointer != NULL)
+		CcFlushCache(sourcefo->SectionObjectPointer, NULL, 0, &iosb);
+	if (NT_SUCCESS(iosb.Status))
+		CcFlushCache(&outvp->SectionObjectPointers, NULL, 0, &iosb);
+	if (!NT_SUCCESS(iosb.Status)) {
+		Status = iosb.Status;
+		goto out;
+	}
+
+	/* CcPurgeCacheSection() takes a signed offset. */
+	if ((int64_t)outoff < 0 || (int64_t)length < 0) {
+		Status = STATUS_INVALID_PARAMETER;
+		goto out;
+	}
+
+	/*
+	 * A mapped destination would keep its old pages and could write
+	 * them back over the clone, so refuse before anything changes.
+	 */
+	if (!zfs_win_purge_range(outvp, outoff, length)) {
+		Status = STATUS_USER_MAPPED_FILE;
+		goto out;
+	}
+
+	/* zfs_clone_range() advances outoff. */
+	uint64_t start = outoff;
 
 	Status = fsctl_errno_to_status(zfs_clone_range(inzp, &inoff, outzp,
 	    &outoff, &length, NULL));
+
+	/* A length of 0, nothing cloned, would purge to the end of file. */
+	if (NT_SUCCESS(Status) && length != 0)
+		zfs_win_cloned_range(FileObject, start, length);
 
 out:
 	ObDereferenceObject(sourcefo);
