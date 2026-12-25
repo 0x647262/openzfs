@@ -3384,6 +3384,34 @@ zfs_parent(struct vnode *vp)
 	return (ZTOV(dzp));
 }
 
+/* A directory, or a file without hard links: its id identifies the name. */
+boolean_t
+zfs_has_one_name(znode_t *zp)
+{
+	return (S_ISDIR(zp->z_mode) || zp->z_links <= 1);
+}
+
+/*
+ * The directory of the name the handle refers to, held.  All names of a
+ * hard linked file share one vnode, so its parent is that of the last open.
+ */
+static struct vnode *
+zfs_handle_parent(struct vnode *vp, zfs_ccb_t *zccb)
+{
+	znode_t *zp = VTOZ(vp);
+	znode_t *dzp;
+
+	if (zfs_has_one_name(zp))
+		return (zfs_parent(vp));
+	if (zfs_zget(zp->z_zfsvfs, zccb->z_name_parent, &dzp) != 0)
+		return (NULL);
+	if (!S_ISDIR(dzp->z_mode)) {
+		zrele(dzp);
+		return (NULL);
+	}
+	return (ZTOV(dzp));
+}
+
 /*
  * Call vnode_setunlink if zfs_zaccess_delete() allows it
  * TODO: provide credentials
@@ -3449,6 +3477,12 @@ zfs_setunlink_ex(FILE_OBJECT *fo, vnode_t *dvp, boolean_t deleteonclose,
 			goto out;
 		}
 		Status = STATUS_CANNOT_DELETE;
+		goto out;
+	}
+
+	/* NTFS does not delete through a handle opened by file id. */
+	if (zccb != NULL && zccb->open_by_id) {
+		Status = STATUS_INVALID_PARAMETER;
 		goto out;
 	}
 
@@ -4195,6 +4229,19 @@ zfs_truncate_open_file(PDEVICE_OBJECT DeviceObject, PFILE_OBJECT FileObject,
 	    end_of_file, B_FALSE, B_FALSE, allocation_size));
 }
 
+/* Ex flag bit, not defined for the _WIN32_WINNT we build with. */
+#define	ZFS_EX_REPLACE_IF_EXISTS	0x01
+
+/*
+ * flags is the first byte of a rename or link request: ReplaceIfExists,
+ * or with the Ex classes the low byte of Flags, which lies there.
+ */
+static boolean_t
+zfs_replace_if_exists(boolean_t ex, UCHAR flags)
+{
+	return ((ex ? flags & ZFS_EX_REPLACE_IF_EXISTS : flags) != 0);
+}
+
 // create hardlink by calling zfs_create
 NTSTATUS
 set_file_link_information(PDEVICE_OBJECT DeviceObject, PIRP Irp,
@@ -4220,7 +4267,9 @@ set_file_link_information(PDEVICE_OBJECT DeviceObject, PIRP Irp,
 	// So, use FileObject to get VP.
 	// Use VP to lookup parent.
 	// Use Filename to find destonation dvp, and vp if it exists.
-	if (IrpSp->FileObject == NULL || IrpSp->FileObject->FsContext == NULL)
+	if (IrpSp->FileObject == NULL ||
+	    IrpSp->FileObject->FsContext == NULL ||
+	    IrpSp->FileObject->FsContext2 == NULL)
 		return (STATUS_INVALID_PARAMETER);
 
 	mount_t *zmo = DeviceObject->DeviceExtension;
@@ -4236,34 +4285,15 @@ set_file_link_information(PDEVICE_OBJECT DeviceObject, PIRP Irp,
 	if (zfsvfs->z_rdonly)
 		return (STATUS_MEDIA_WRITE_PROTECTED);
 
-	FILE_OBJECT *RootFileObject = NULL;
 	PFILE_OBJECT FileObject = IrpSp->FileObject;
+	PFILE_OBJECT dFileObject = IrpSp->Parameters.SetFile.FileObject;
 	struct vnode *fvp = FileObject->FsContext;
 	zfs_ccb_t *fccb = FileObject->FsContext2;
-	znode_t *zp = VTOZ(fvp);
-	znode_t *dzp = NULL;
 	int error;
 	ULONG outlen;
-	char *remainder = NULL;
 	char buffer[PATH_MAX], *filename;
-	struct vnode *tdvp = NULL, *tvp = NULL, *fdvp = NULL;
-	boolean_t fvp_held = B_FALSE;
-	uint64_t parent = 0;
-
-	// If given a RootDirectory Handle, lookup tdvp. It is a handle in
-	// the caller's table, so reference it with the requestor's mode
-	// (KernelMode on a user handle is a Driver Verifier violation).
-	if (link->RootDirectory != 0) {
-		if (ObReferenceObjectByHandle(link->RootDirectory,
-		    0, *IoFileObjectType, Irp->RequestorMode,
-		    (void *)&RootFileObject, NULL) != STATUS_SUCCESS) {
-			return (STATUS_INVALID_PARAMETER);
-		}
-		tdvp = RootFileObject->FsContext;
-	} else {
-		// Name can be absolute, if so use name, otherwise,
-		// use vp's parent.
-	}
+	struct vnode *tdvp = NULL, *tvp = NULL;
+	znode_t *tzp = NULL;
 
 	// Convert incoming filename to utf8
 	error = RtlUnicodeToUTF8N(buffer, PATH_MAX - 1, &outlen,
@@ -4271,14 +4301,17 @@ set_file_link_information(PDEVICE_OBJECT DeviceObject, PIRP Irp,
 
 	if (error != STATUS_SUCCESS &&
 	    error != STATUS_SOME_NOT_MAPPED) {
-		if (RootFileObject)
-			ObDereferenceObject(RootFileObject);
 		return (STATUS_ILLEGAL_CHARACTER);
 	}
 
 	// Output string is only null terminated if input is, so do so now.
 	buffer[outlen] = 0;
 	filename = buffer;
+
+	// If it ends with "\", strip it.
+	if (outlen > 0 &&
+	    buffer[outlen - 1] == '\\')
+		buffer[outlen - 1] = 0;
 
 	if (/* strchr(filename, '/') ||
 	    strchr(filename, '\\') || */
@@ -4287,54 +4320,62 @@ set_file_link_information(PDEVICE_OBJECT DeviceObject, PIRP Irp,
 	    !strcasecmp("EA:$DATA", filename) ||
 	    !strcasecmp("reparse:$DATA", filename) ||
 	    !strcasecmp("casesensitive:$DATA", filename)) {
-		if (RootFileObject)
-			ObDereferenceObject(RootFileObject);
 		return (STATUS_OBJECT_NAME_INVALID);
 	}
 
-
-	// Filename is often "\??\E:\name" so we want to eat everything
-	// up to the "\name"
-	if ((filename[0] == '\\') &&
-	    (filename[1] == '?') &&
-	    (filename[2] == '?') &&
-	    (filename[3] == '\\') &&
-	    /* [4] drive letter */
-	    (filename[5] == ':') &&
-	    (filename[6] == '\\'))
-		filename = &filename[6];
-
-	error = zfs_find_dvp_vp(zfsvfs, filename, 1, 0, &remainder, &tdvp,
-	    &tvp, 0, 0, fccb != NULL ? &fccb->cred : NULL);
-	if (error) {
-		if (RootFileObject)
-			ObDereferenceObject(RootFileObject);
-		return (STATUS_OBJECTID_NOT_FOUND);
-	}
-
-	// Fetch parent
-	VERIFY(sa_lookup(zp->z_sa_hdl, SA_ZPL_PARENT(zfsvfs),
-	    &parent, sizeof (parent)) == 0);
-
 	/*
-	 * fvp is held only once we have taken the hold below. The error
-	 * paths before that must not release it: the only reference on it
-	 * is then the dispatcher's own, and dropping that one underflows
-	 * v_iocount when the dispatcher releases it.
+	 * For a full path, or a name relative to RootDirectory, the I/O
+	 * manager has opened the target directory, following any junction
+	 * or mount point. Only the last component is left to us. A simple
+	 * name is created next to the name this handle was opened by.
 	 */
+	char *leaf = strrchr(filename, '\\');
+	if (leaf != NULL) {
+		if (dFileObject == NULL)
+			return (STATUS_OBJECT_NAME_INVALID);
+		filename = leaf + 1;
+	}
+	/* No stream links. This also catches a volume root, "X:". */
+	if (filename[0] == 0 || strpbrk(filename, "/:") != NULL)
+		return (STATUS_OBJECT_NAME_INVALID);
 
-	// Fetch fdvp
-	error = zfs_zget(zfsvfs, parent, &dzp);
-	if (error) {
-		error = STATUS_OBJECTID_NOT_FOUND;
+	if (dFileObject != NULL) {
+		tdvp = dFileObject->FsContext;
+		if (VN_HOLD(tdvp) != 0)
+			return (STATUS_OBJECT_PATH_NOT_FOUND);
+	} else {
+		tdvp = zfs_handle_parent(fvp, fccb);
+		if (tdvp == NULL)
+			return (STATUS_OBJECT_PATH_NOT_FOUND);
+	}
+	VERIFY0(VN_HOLD(fvp));
+
+	error = zfs_lookup(VTOZ(tdvp), filename, &tzp, LOOKUP_NO_AUTOMOUNT,
+	    &fccb->cred, NULL, NULL);
+	if (error == 0) {
+		tvp = ZTOV(tzp);
+	} else if (error != ENOENT) {
+		error = zfs_error_to_ntstatus(error);
 		goto out;
 	}
-	fdvp = ZTOV(dzp);
 
-	VN_HOLD(fvp);
-	fvp_held = B_TRUE;
-	// "tvp"(if not NULL) and "tdvp" is held by zfs_find_dvp_vp
+	boolean_t replace = zfs_replace_if_exists(ExVariant,
+	    link->ReplaceIfExists);
 
+	/* zfs_link() would replace an empty directory with the file. */
+	if (tvp != NULL && vnode_isdir(tvp)) {
+		error = replace ? STATUS_ACCESS_DENIED :
+		    STATUS_OBJECT_NAME_COLLISION;
+		goto out;
+	}
+	/*
+	 * The name is already a link to this file. Replacing it would remove
+	 * the name and then refuse to link the now unlinked file.
+	 */
+	if (tvp == fvp && replace) {
+		error = STATUS_SUCCESS;
+		goto out;
+	}
 	if (tvp != NULL &&
 	    (!MmFlushImageSection(&tvp->SectionObjectPointers,
 	    MmFlushForWrite))) {
@@ -4342,16 +4383,7 @@ set_file_link_information(PDEVICE_OBJECT DeviceObject, PIRP Irp,
 		goto out;
 	}
 
-	boolean_t replace;
-#if defined(FILE_LINK_REPLACE_IF_EXISTS)
-	if (ExVariant)
-		replace = ((FILE_LINK_INFORMATION_EX *)link)->Flags &
-		    FILE_LINK_REPLACE_IF_EXISTS;
-	else
-#endif
-		replace = link->ReplaceIfExists;
-	error = zfs_link(VTOZ(tdvp), VTOZ(fvp),
-	    remainder ? remainder : filename, NULL,
+	error = zfs_link(VTOZ(tdvp), VTOZ(fvp), filename, NULL,
 	    replace ? FLINKREPLACE : 0);
 
 	if (error == 0) {
@@ -4375,14 +4407,8 @@ set_file_link_information(PDEVICE_OBJECT DeviceObject, PIRP Irp,
 
 	// Release all holds
 out:
-	if (RootFileObject)
-		ObDereferenceObject(RootFileObject);
-	if (tdvp)
-		VN_RELE(tdvp);
-	if (fdvp)
-		VN_RELE(fdvp);
-	if (fvp_held)
-		VN_RELE(fvp);
+	VN_RELE(tdvp);
+	VN_RELE(fvp);
 	if (tvp)
 		VN_RELE(tvp);
 
@@ -4617,7 +4643,11 @@ set_file_rename_information(PDEVICE_OBJECT DeviceObject, PIRP Irp,
 	fvp_held = B_TRUE;
 
 	// Fetch parent, and hold
-	fdvp = zfs_parent(fvp);
+	fdvp = zfs_handle_parent(fvp, fccb);
+	if (fdvp == NULL) {
+		error = STATUS_OBJECT_PATH_NOT_FOUND;
+		goto out;
+	}
 
 	// "tvp" (if not NULL) and "tdvp" is held by zfs_find_dvp_vp
 
@@ -4687,6 +4717,7 @@ set_file_rename_information(PDEVICE_OBJECT DeviceObject, PIRP Irp,
 		atomic_inc_64(&zp->z_name_renamed);
 
 		znode_t *tdzp = VTOZ(tdvp);
+		fccb->z_name_parent = tdzp->z_id;
 
 		// NTFS is the weird kid on the block here, if the parents are
 		// the same, it uses RENAME event. When the parents are
@@ -5843,9 +5874,14 @@ file_name_information(PDEVICE_OBJECT DeviceObject, PIRP Irp,
 		strlcpy(strname, "\\", MAXPATHLEN);
 	} else {
 
-		// Should never be unset, but detect renames
+		/*
+		 * Should never be unset, but detect renames. A hard linked
+		 * file keeps the name it was opened by: rebuilding would pick
+		 * any of its names, and delete acts on this one.
+		 */
 		if ((zccb->z_name_cache == NULL) ||
-		    (zp->z_name_renamed > zccb->z_name_rename)) {
+		    (zfs_has_one_name(zp) &&
+		    zp->z_name_renamed > zccb->z_name_rename)) {
 
 			zccb->z_name_rename = zp->z_name_renamed;
 
@@ -5856,6 +5892,11 @@ file_name_information(PDEVICE_OBJECT DeviceObject, PIRP Irp,
 				    __func__);
 				// VN_RELE(vp);
 				// return (STATUS_OBJECT_PATH_NOT_FOUND);
+			} else if (zp->z_sa_hdl != NULL) {
+				(void) sa_lookup(zp->z_sa_hdl,
+				    SA_ZPL_PARENT(zp->z_zfsvfs),
+				    &zccb->z_name_parent,
+				    sizeof (zccb->z_name_parent));
 			}
 		}
 

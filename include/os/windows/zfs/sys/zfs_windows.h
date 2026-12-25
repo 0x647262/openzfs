@@ -42,11 +42,13 @@ struct zfs_ccb {
 	uint64_t ea_index;		// EA list offset
 	uint64_t uio_offset;		// uio offset
 	uint32_t deleteonclose;		// Marked for deletion
+	boolean_t open_by_id;		// FILE_OPEN_BY_FILE_ID
 	uint32_t ContainsWildCards;	// searchname has wildcards
 
 	uint32_t z_name_len;		// name at open
 	uint32_t z_name_offset;		// offset to name (skipping dirs)
 	char *z_name_cache;		// ptr to full path
+	uint64_t z_name_parent;		// object id of the name's directory
 	uint64_t z_name_rename;		// last rename time, if any
 
 	UNICODE_STRING searchname;	// Search pattern (dirlist)
@@ -152,6 +154,7 @@ extern int	zfs_build_path(znode_t *start_zp, znode_t *start_parent,
     char **fullpath, uint32_t *returnsize, uint32_t *start_zp_offset);
 extern int	zfs_build_path_stream(znode_t *start_zp, znode_t *start_parent,
     char **fullpath, uint32_t *returnsize, uint32_t *start_zp_offset, char *);
+extern boolean_t zfs_has_one_name(znode_t *zp);
 
 extern int	xattr_protected(const char *name);
 extern int	xattr_stream(const char *name);

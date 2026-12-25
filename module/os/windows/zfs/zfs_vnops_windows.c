@@ -412,6 +412,63 @@ zfs_init_cache(FILE_OBJECT *fo, struct vnode *vp, CC_FILE_SIZES *ccfs)
  */
 
 /*
+ * The name built from the object id is any one of a hard linked file's
+ * names, use the one this open named.  A relative open has only that in
+ * FileName, and a reopen by handle no name at all.
+ */
+static void
+zfs_keep_opened_name(zfs_ccb_t *zccb, vnode_t *vp, FILE_OBJECT *fileobject)
+{
+	UNICODE_STRING leaf = fileobject->FileName;
+	char *path;
+	ULONG len;
+
+	if (leaf.Length == 0) {
+		FILE_OBJECT *related = fileobject->RelatedFileObject;
+		if (related == NULL || related->FsContext != vp ||
+		    related->FsContext2 == NULL)
+			return;
+		zfs_ccb_t *rccb = related->FsContext2;
+		if (rccb->z_name_cache == NULL)
+			return;
+		path = kmem_alloc(rccb->z_name_len, KM_SLEEP);
+		memcpy(path, rccb->z_name_cache, rccb->z_name_len);
+		kmem_free(zccb->z_name_cache, zccb->z_name_len);
+		zccb->z_name_cache = path;
+		zccb->z_name_len = rccb->z_name_len;
+		zccb->z_name_offset = rccb->z_name_offset;
+		zccb->z_name_parent = rccb->z_name_parent;
+		return;
+	}
+
+	/* Keep the directory part of the built path, replace the last name. */
+	USHORT chars = leaf.Length / sizeof (WCHAR);
+	USHORT start = chars;
+	while (start > 0 && leaf.Buffer[start - 1] != L'\\')
+		start--;
+	leaf.Buffer += start;
+	leaf.Length = (chars - start) * sizeof (WCHAR);
+
+	ULONG size = zccb->z_name_offset + leaf.Length * 2 + 1;
+	path = kmem_alloc(size, KM_SLEEP);
+	memcpy(path, zccb->z_name_cache, zccb->z_name_offset);
+	NTSTATUS status = RtlUnicodeToUTF8N(path + zccb->z_name_offset,
+	    size - zccb->z_name_offset - 1, &len, leaf.Buffer, leaf.Length);
+	if (!NT_SUCCESS(status)) {
+		kmem_free(path, size);
+		return;
+	}
+	path[zccb->z_name_offset + len] = '\0';
+	/* "name::$DATA" is the file itself */
+	char *colon = strchr(path + zccb->z_name_offset, ':');
+	if (colon != NULL)
+		*colon = '\0';
+	kmem_free(zccb->z_name_cache, zccb->z_name_len);
+	zccb->z_name_cache = path;
+	zccb->z_name_len = size;
+}
+
+/*
  * FileObject->FsContext will point to vnode, many FileObjects can point
  * to same vnode.
  * FileObject->FsContext2 will point to own "zfs_ccb_t" and be unique
@@ -433,6 +490,9 @@ zfs_couplefileobject(vnode_t *vp, vnode_t *dvp, FILE_OBJECT *fileobject,
 		zccb = kmem_zalloc(sizeof (zfs_ccb_t), KM_SLEEP);
 		zccb->magic = ZFS_CCB_MAGIC;
 		spl_fill_cred_from_irp(&zccb->cred, Irp);
+		PIO_STACK_LOCATION irpsp = IoGetCurrentIrpStackLocation(Irp);
+		zccb->open_by_id = irpsp->MajorFunction == IRP_MJ_CREATE &&
+		    (irpsp->Parameters.Create.Options & FILE_OPEN_BY_FILE_ID);
 		fileobject->FsContext2 = zccb;
 	} else {
 		zccb = fileobject->FsContext2;
@@ -450,6 +510,14 @@ zfs_couplefileobject(vnode_t *vp, vnode_t *dvp, FILE_OBJECT *fileobject,
 
 	if (dvp)
 		vnode_setparent(vp, dvp);
+
+	/* v_parent is shared by all handles, the name below is not. */
+	if (dvp != NULL) {
+		zccb->z_name_parent = VTOZ(dvp)->z_id;
+	} else if (zp != NULL && zp->z_sa_hdl != NULL) {
+		(void) sa_lookup(zp->z_sa_hdl, SA_ZPL_PARENT(zp->z_zfsvfs),
+		    &zccb->z_name_parent, sizeof (zccb->z_name_parent));
+	}
 
 	uint64_t s = 0ULL;
 	uint64_t a = 0ULL;
@@ -532,50 +600,13 @@ zfs_couplefileobject(vnode_t *vp, vnode_t *dvp, FILE_OBJECT *fileobject,
 		    stream);
 
 		/*
-		 * For hardlinks (z_links > 1), zfs_build_path resolves the
-		 * inode's primary name via ZAP lookup, which may differ from
-		 * the name the caller used to open this file.  Override
-		 * z_name_cache with the verbatim FileObject->FileName so that
-		 * FileNameInformation, FileNormalizedNameInformation, and
-		 * directory-change notifications all reflect the opened link
-		 * name rather than an arbitrary alternate name for the inode.
-		 *
-		 * Streams are excluded: stream opens use a synthesised name
-		 * and the caller-supplied FileObject->FileName includes the
-		 * ":stream:$DATA" suffix, which needs separate handling.
-		 *
-		 * FILE_OPEN_BY_FILE_ID opens are excluded: FileName.Buffer
-		 * contains raw inode bytes, not a path.  The leading-backslash
-		 * check catches this since real paths always start with L'\\'.
+		 * Delete, rename, FileNameInformation and notifications act
+		 * on this name.  Streams have a synthesised one, and a file id
+		 * in FileName is not a name.
 		 */
 		if (zp != NULL && zp->z_links > 1 && stream == NULL &&
-		    fileobject->FileName.Buffer != NULL &&
-		    fileobject->FileName.Length >= sizeof (WCHAR) &&
-		    fileobject->FileName.Buffer[0] == L'\\') {
-			ULONG bytes_needed =
-			    (fileobject->FileName.Length / sizeof (WCHAR))
-			    * 4 + 1;
-			char *fo_name = kmem_alloc(bytes_needed, KM_SLEEP);
-			ULONG fo_len = 0;
-			NTSTATUS ns = RtlUnicodeToUTF8N(fo_name,
-			    bytes_needed - 1, &fo_len,
-			    fileobject->FileName.Buffer,
-			    fileobject->FileName.Length);
-			if (NT_SUCCESS(ns) || ns == STATUS_SOME_NOT_MAPPED) {
-				fo_name[fo_len] = '\0';
-				if (zccb->z_name_cache != NULL)
-					kmem_free(zccb->z_name_cache,
-					    zccb->z_name_len);
-				zccb->z_name_cache = fo_name;
-				zccb->z_name_len = bytes_needed;
-				/* offset past the last backslash */
-				char *last_bs = strrchr(fo_name, '\\');
-				zccb->z_name_offset = last_bs ?
-				    (uint32_t)(last_bs - fo_name + 1) : 0;
-			} else {
-				kmem_free(fo_name, bytes_needed);
-			}
-		}
+		    !zccb->open_by_id && zccb->z_name_cache != NULL)
+			zfs_keep_opened_name(zccb, vp, fileobject);
 	}
 
 	// Debug, remember what Vpb we returned
@@ -8641,6 +8672,91 @@ add_thread_job(PDEVICE_OBJECT DeviceObject, PIRP Irp, int len,
 	return (TRUE);
 }
 
+/* Remove name from directory dir, but only while it still is obj. */
+static int
+zfs_remove_at(zfsvfs_t *zfsvfs, uint64_t dir, char *name, uint64_t obj,
+    boolean_t isdir)
+{
+	/*
+	 * Use a kernel credential (uid=0) for the ZFS-level delete.  Windows
+	 * already verified that the opener had DELETE access on this handle
+	 * (via SeAccessCheck at IRP_MJ_CREATE time and again when
+	 * FileDispositionInformation(Ex) was processed), so the ZFS POSIX ACL
+	 * re-check here is redundant.  Without a kernel cred, callers running
+	 * as non-root uid (e.g. git at uid 1000) hit secpolicy_vnode_access2()
+	 * which only permits uid==0, causing delete_entry to return EACCES and
+	 * leaving the file in the directory with z_unlinked set — the root
+	 * cause of "config.lock: File exists" errors in git clone on ZFS.
+	 */
+	cred_t kcr = { .cr_uid = 0, .cr_gid = 0 };
+	znode_t *dzp;
+	int error;
+
+	error = zfs_zget(zfsvfs, dir, &dzp);
+	if (error != 0)
+		return (error);
+
+	if (!S_ISDIR(dzp->z_mode))
+		error = ENOENT;
+	else if (isdir)
+		error = zfs_rmdir_obj(dzp, name, obj, NULL, &kcr, 0);
+	else
+		error = zfs_remove_obj(dzp, name, obj, &kcr, 0);
+
+	zrele(dzp);
+	return (error);
+}
+
+/*
+ * Remove obj under the name the handle refers to, in directory dir, and
+ * nothing else that carries that name by now.  A rename through another
+ * handle leaves both stale.  An object with only one name is then found
+ * again from its parent id; hard links share that id, so for them there is
+ * nothing more to go by.
+ */
+static int
+zfs_remove_handle_entry(zfsvfs_t *zfsvfs, uint64_t dir, uint64_t obj,
+    zfs_ccb_t *zccb)
+{
+	znode_t *zp;
+	uint64_t parent;
+	boolean_t isdir, one_name;
+	char *name;
+	int error;
+
+	/* The lookups here need the objset, not only the removal. */
+	if ((error = zfs_enter(zfsvfs, FTAG)) != 0)
+		return (error);
+
+	error = zfs_zget(zfsvfs, obj, &zp);
+	if (error != 0)
+		goto out;
+	isdir = S_ISDIR(zp->z_mode);
+	one_name = zfs_has_one_name(zp);
+	error = sa_lookup(zp->z_sa_hdl, SA_ZPL_PARENT(zfsvfs),
+	    &parent, sizeof (parent));
+	zrele(zp);
+	if (error != 0)
+		goto out;
+
+	error = ENOENT;
+	if (zccb->z_name_cache != NULL)
+		error = zfs_remove_at(zfsvfs, dir,
+		    zccb->z_name_cache + zccb->z_name_offset, obj, isdir);
+	if (error != ENOENT || !one_name)
+		goto out;
+
+	name = kmem_alloc(ZAP_MAXNAMELEN_NEW, KM_SLEEP);
+	error = zap_value_search(zfsvfs->z_os, parent, obj,
+	    ZFS_DIRENT_OBJ(-1ULL), name, ZAP_MAXNAMELEN_NEW);
+	if (error == 0)
+		error = zfs_remove_at(zfsvfs, parent, name, obj, isdir);
+	kmem_free(name, ZAP_MAXNAMELEN_NEW);
+out:
+	zfs_exit(zfsvfs, FTAG);
+	return (error);
+}
+
 /*
  * The lifetime of a delete.
  * 1) If a file open is marked DELETE_ON_CLOSE in zfs_vnop_lookup() we will
@@ -8658,21 +8774,15 @@ add_thread_job(PDEVICE_OBJECT DeviceObject, PIRP Irp, int len,
  * delete_entry() to remove the file.
  */
 NTSTATUS
-delete_entry(PDEVICE_OBJECT DeviceObject, PIRP Irp, PIO_STACK_LOCATION IrpSp,
-    vnode_t *parent_vp)
+delete_entry(PDEVICE_OBJECT DeviceObject, PIRP Irp, PIO_STACK_LOCATION IrpSp)
 {
-	// In Unix, both zfs_unlink and zfs_rmdir expect a filename,
-	// and we do not have that here
-	struct vnode *vp = NULL, *dvp = NULL;
+	struct vnode *vp = NULL;
 	int error;
-	char filename[MAXPATHLEN];
-	ULONG outlen;
 	znode_t *zp = NULL;
 	mount_t *zmo = DeviceObject->DeviceExtension;
 
 	if (IrpSp->FileObject->FsContext == NULL ||
-	    IrpSp->FileObject->FileName.Buffer == NULL ||
-	    IrpSp->FileObject->FileName.Length == 0) {
+	    IrpSp->FileObject->FsContext2 == NULL) {
 		dprintf("%s: called with missing arguments, can't delete\n",
 		    __func__);
 		return (STATUS_INSTANCE_NOT_AVAILABLE); // FIXME
@@ -8689,58 +8799,8 @@ delete_entry(PDEVICE_OBJECT DeviceObject, PIRP Irp, PIO_STACK_LOCATION IrpSp,
 	if (zp->z_is_ctldir)
 		return (STATUS_SUCCESS);
 
-	// find parent and hold.
-	if (parent_vp != NULL) {
-		VERIFY0(VN_HOLD(parent_vp));
-		dvp = parent_vp;
-	} else {
-		dvp = zfs_parent(vp);
-	}
-
-	if (dvp == NULL)
-		return (STATUS_INSTANCE_NOT_AVAILABLE);
-
-	// Unfortunately, filename is littered with "\", clean it up,
-	// or search based on ID to get name?
-#if 0
-	dprintf("%s: deleting '%.*S'\n", __func__,
-	    (int)(IrpSp->FileObject->FileName.Length / sizeof (WCHAR)),
-	    IrpSp->FileObject->FileName.Buffer);
-#endif
-	error = RtlUnicodeToUTF8N(filename, MAXPATHLEN - 1, &outlen,
-	    IrpSp->FileObject->FileName.Buffer,
-	    IrpSp->FileObject->FileName.Length);
-
-	if (error != STATUS_SUCCESS &&
-	    error != STATUS_SOME_NOT_MAPPED) {
-		VN_RELE(dvp);
-		VN_RELE(vp);
-		dprintf("%s: some illegal characters\n", __func__);
-		return (STATUS_INVALID_PARAMETER); // test.exe
-		return (STATUS_ILLEGAL_CHARACTER);
-	}
-	while (outlen > 0 && filename[outlen - 1] == '\\') outlen--;
-	filename[outlen] = 0;
-
-	dprintf("%s: deleting '%s'\n", __func__, filename);
-
-	// FIXME, use z_name_cache and offset
-	char *finalname = NULL;
-	if ((finalname = strrchr(filename, '\\')) != NULL)
-		finalname = &finalname[1];
-	else
-		finalname = filename;
-
-	// Check if it has :stream
-	char *stream_name = NULL;
-	error = stream_parse(filename, &stream_name);
-	if (error == 0 && stream_name != NULL)
-		finalname = stream_name;
-
-	dprintf("final delete name as '%s'\n", finalname);
-
-	// Release final HOLD on item, ready for deletion
-	int isdir = vnode_isdir(vp);
+	uint64_t obj = zp->z_id;
+	zfs_ccb_t *zccb = IrpSp->FileObject->FsContext2;
 
 	/* ZFS deletes from filename, so RELE last hold on vp. */
 	// vnode_flushcache(vp, IrpSp->FileObject, B_TRUE);
@@ -8772,34 +8832,11 @@ delete_entry(PDEVICE_OBJECT DeviceObject, PIRP Irp, PIO_STACK_LOCATION IrpSp,
 	VN_RELE(vp);
 	vp = NULL;
 
-	/*
-	 * Use a kernel credential (uid=0) for the ZFS-level delete.  Windows
-	 * already verified that the opener had DELETE access on this handle
-	 * (via SeAccessCheck at IRP_MJ_CREATE time and again when
-	 * FileDispositionInformation(Ex) was processed), so the ZFS POSIX ACL
-	 * re-check here is redundant.  Without a kernel cred, callers running
-	 * as non-root uid (e.g. git at uid 1000) hit secpolicy_vnode_access2()
-	 * which only permits uid==0, causing delete_entry to return EACCES and
-	 * leaving the file in the directory with z_unlinked set — the root
-	 * cause of "config.lock: File exists" errors in git clone on ZFS.
-	 */
-	cred_t kcr = { .cr_uid = 0, .cr_gid = 0 };
-
-	if (isdir) {
-
-		error = zfs_rmdir(VTOZ(dvp), finalname, NULL, &kcr, 0);
-
-	} else {
-
-		error = zfs_remove(VTOZ(dvp), finalname, &kcr, 0);
-
-	}
+	error = zfs_remove_handle_entry(zfsvfs, zccb->z_name_parent, obj,
+	    zccb);
 
 	if (error == ENOTEMPTY)
 		error = STATUS_DIRECTORY_NOT_EMPTY;
-
-	// Release parent.
-	VN_RELE(dvp);
 
 	dprintf("%s: returning %d\n", __func__, error);
 	return (error);
@@ -9231,7 +9268,6 @@ zfs_fileobject_cleanup(PDEVICE_OBJECT DeviceObject, PIRP Irp,
 	znode_t *zp = NULL;
 	zfs_ccb_t *zccb = NULL;
 	boolean_t locked = B_FALSE;
-	vnode_t *dvp = NULL;
 
 	/* captured decisions */
 	boolean_t need_notify_cleanup = B_FALSE;
@@ -9395,7 +9431,6 @@ zfs_fileobject_cleanup(PDEVICE_OBJECT DeviceObject, PIRP Irp,
 	 * dvp->usecount while parent is referenced. If we do not, then
 	 * calling zfs_rmdir() will return ENOTEMPTY.
 	 */
-	dvp = vnode_parent(vp); // Best effort, can be NULL.
 	vnode_setparent(vp, NULL);
 
 	dprintf("FO %p CacheSup %lu SecObjPtr %p and DatSecObj %p\n",
@@ -9512,33 +9547,28 @@ zfs_fileobject_cleanup(PDEVICE_OBJECT DeviceObject, PIRP Irp,
 	 * still alive under its other names and those handles must
 	 * continue to work normally.
 	 *
-	 * zccb->z_name_cache is per-file-object (not per-vnode) and was
-	 * set at open time to the exact name used to open this link, so
-	 * z_name_cache + z_name_offset gives the correct component name
-	 * to pass to zfs_remove without any further conversion.
+	 * zccb->z_name_cache and z_name_parent are per-file-object (not
+	 * per-vnode) and name the link this handle was opened by.
 	 */
-	if (need_hardlink_delete) {
+	if (need_hardlink_delete && !S_ISDIR(zp->z_mode)) {
 		zfsvfs_t *zfsvfs = vfs_fsprivate(fzmo);
 
-		if (zccb && zccb->z_name_cache != NULL && dvp != NULL) {
-			char *hl_name =
-			    zccb->z_name_cache + zccb->z_name_offset;
-			dprintf("%s: hardlink remove '%s'\n",
-			    __func__, hl_name);
-			zfs_send_notify(zfsvfs, zccb->z_name_cache,
-			    zccb->z_name_offset,
-			    FILE_NOTIFY_CHANGE_FILE_NAME,
-			    FILE_ACTION_REMOVED);
-			VERIFY0(VN_HOLD(dvp));
-			int hl_err = zfs_remove(VTOZ(dvp),
-			    hl_name, NULL, 0);
-			VN_RELE(dvp);
-			dvp = NULL;
-			if (hl_err != 0)
+		if (zccb && zccb->z_name_cache != NULL) {
+			dprintf("%s: hardlink remove '%s'\n", __func__,
+			    zccb->z_name_cache + zccb->z_name_offset);
+			int hl_err = zfs_remove_handle_entry(zfsvfs,
+			    zccb->z_name_parent, zp->z_id, zccb);
+			if (hl_err != 0) {
 				dprintf("%s: hardlink remove failed %d\n",
 				    __func__, hl_err);
+			} else {
+				zfs_send_notify(zfsvfs, zccb->z_name_cache,
+				    zccb->z_name_offset,
+				    FILE_NOTIFY_CHANGE_FILE_NAME,
+				    FILE_ACTION_REMOVED);
+			}
 		} else {
-			dprintf("%s: hardlink delete: no zccb/dvp\n",
+			dprintf("%s: hardlink delete: no zccb\n",
 			    __func__);
 		}
 	}
@@ -9602,7 +9632,7 @@ zfs_fileobject_cleanup(PDEVICE_OBJECT DeviceObject, PIRP Irp,
 		 * Do not touch vp after this call succeeds or fails.
 		 */
 		*hold_vp = NULL;
-		Status = delete_entry(DeviceObject, Irp, IrpSp, dvp);
+		Status = delete_entry(DeviceObject, Irp, IrpSp);
 		if (Status != STATUS_SUCCESS) {
 			dprintf("Deletion failed: %08x\n", Status);
 			vnode_setunlink(vp, DELETE_PENDING);
