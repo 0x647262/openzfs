@@ -6747,7 +6747,8 @@ frpi_collect_cb(void *mp, void *arg)
 	mount_t *m = mp;
 	frpi_collect_ctx_t *ctx = arg;
 
-	if (m->type != MOUNT_TYPE_DCB || m->ascii_name == NULL)
+	if (m->type != MOUNT_TYPE_DCB || m->ascii_name == NULL ||
+	    m->dcb_del_pending)
 		return (0);
 	const char *mo = m->mounted_on;
 	if (mo == NULL || mo[0] != '\\')
@@ -10765,57 +10766,6 @@ _Function_class_(DRIVER_DISPATCH)
 			break;
 		case IRP_MN_SURPRISE_REMOVAL:
 			dprintf("IRP_MN_SURPRISE_REMOVAL\n");
-			/*
-			 * Block new IRP_MJ_CREATE opens so that
-			 * IopInvalidateVolumesForDevice (called later in
-			 * IopRemoveDevice on the same thread) cannot open a
-			 * file object on this device after PnP has internally
-			 * deleted the device node.  If it could, the subsequent
-			 * close would fire IopCompleteUnloadOrDelete ->
-			 * ObDereferenceSecurityDescriptor on an SD with
-			 * already 0, BSODing (INVALID_REFERENCE_COUNT, 0x139).
-			 */
-			zmo->dcb_del_pending = B_TRUE;
-
-			/*
-			 * dcb_del_pending only blocks NEW opens; a FILE_OBJECT
-			 * opened on this device before this point (e.g. by
-			 * IopInvalidateVolumesForDevice, or Windows' own PnP
-			 * worker thread doing housekeeping) may still be open
-			 * or in the process of closing.  If DeviceObject's
-			 * ReferenceCount is still > 0 when PnP's own
-			 * device-node deletion proceeds (IopRemoveDevice /
-			 * PnpDeleteLockedDeviceNode), that close races the
-			 * device's own teardown and hits the exact same
-			 * ObDereferenceSecurityDescriptor / 0x139 crash on an
-			 * already-0 refcount.  Since dcb_del_pending now blocks
-			 * new opens, the count can only decrease; yield briefly
-			 * so any in-flight close can complete and drain it to 0
-			 * before we hand control back to PnP.  Same pattern as
-			 * zfs_vss_snapshot_remove() in zfs_vss.c, which fixed
-			 * the identical race for VSS snapshot devices.  1 ms
-			 * per tick, up to 100 ticks (100 ms total).
-			 */
-			if (DeviceObject->ReferenceCount > 0) {
-				LARGE_INTEGER surprise_delay;
-				int surprise_poll;
-
-				surprise_delay.QuadPart = -10000LL; // 1ms
-				dprintf("IRP_MN_SURPRISE_REMOVAL: "
-				    "ReferenceCount > 0, waiting for PnP to "
-				    "drain\n");
-				for (surprise_poll = 0;
-				    surprise_poll < 100 &&
-				    DeviceObject->ReferenceCount > 0;
-				    surprise_poll++) {
-					KeDelayExecutionThread(KernelMode,
-					    FALSE, &surprise_delay);
-				}
-				dprintf("IRP_MN_SURPRISE_REMOVAL: waited "
-				    "%d ms, ReferenceCount now %d\n",
-				    surprise_poll,
-				    (int)DeviceObject->ReferenceCount);
-			}
 			Status = STATUS_SUCCESS;
 			break;
 		case IRP_MN_START_DEVICE:
@@ -10828,7 +10778,19 @@ _Function_class_(DRIVER_DISPATCH)
 			break;
 		case IRP_MN_REMOVE_DEVICE:
 			dprintf("IRP_MN_REMOVE_DEVICE\n");
-			// Status = STATUS_UNSUCCESSFUL;
+			/*
+			 * PnP also removes a device we still report, one the
+			 * user disables for example, and removes it again after
+			 * a reply without it. Only then may it be deleted. PnP
+			 * holds a reference on it here.
+			 */
+			if (zmo->dcb_missing) {
+				zmo->dcb_missing = B_FALSE;
+				vfs_mount_remove(zmo);
+				zfs_delete_disk_device(zmo);
+				KeSetEvent((PRKEVENT)&zmo->device_deleted_event,
+				    0, FALSE);
+			}
 			Status = STATUS_SUCCESS;
 			break;
 		case IRP_MN_QUERY_DEVICE_RELATIONS:

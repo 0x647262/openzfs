@@ -1105,7 +1105,7 @@ vqovn_find_cb(void *mp, void *arg)
 	mount_t *m = mp;
 	vqovn_ctx_t *ctx = arg;
 
-	if (m->type != MOUNT_TYPE_DCB ||
+	if (m->type != MOUNT_TYPE_DCB || m->dcb_del_pending ||
 	    m->ascii_name == NULL ||
 	    strcmp(m->ascii_name, ctx->dataset) != 0)
 		return (0);

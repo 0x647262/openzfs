@@ -215,6 +215,7 @@ extern void mount_add_device(PDRIVER_OBJECT DriverObject,
     PDEVICE_OBJECT PhysicalDeviceObject);
 extern void zfs_windows_unmount_free(PUNICODE_STRING symlink_name);
 extern void zfs_release_mount(mount_t *zmo);
+extern void zfs_delete_disk_device(mount_t *dcb);
 extern void zfs_unload_ioctl(PDEVICE_OBJECT, PVOID Context);
 
 

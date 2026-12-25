@@ -125,6 +125,7 @@ struct mount
 	KEVENT volume_removed_event;
 	KEVENT volume_adddevice_event; // Until AddDevice is called
 	KEVENT volume_mounted_event; // Until full mount is done.
+	KEVENT device_deleted_event; // Until PnP has removed the DCB
 
 	// Linked list of mounts
 	list_node_t mount_node;
@@ -158,16 +159,17 @@ struct mount
 	 */
 	boolean_t	vss_mountmgr_probed;
 	/*
-	 * Set in IRP_MN_SURPRISE_REMOVAL for MOUNT_TYPE_DCB disk devices.
-	 * IRP_MJ_CREATE checks this and rejects with STATUS_DEVICE_REMOVED,
-	 * preventing IopInvalidateVolumesForDevice (called from IopRemoveDevice
-	 * after PnP internally deletes the device node) from opening a new file
-	 * object on the already-deleted device.  Without this guard the close
-	 * of that file object triggers a second IopCompleteUnloadOrDelete ->
-	 * ObDereferenceSecurityDescriptor on an SD whose refcount is already 0,
-	 * BSODing with INVALID_REFERENCE_COUNT (0x139).
+	 * Set when a MOUNT_TYPE_DCB disk device is to go. It takes no new
+	 * opens (STATUS_DEVICE_REMOVED) and is left out of BusRelations.
 	 */
 	boolean_t	dcb_del_pending;
+	/* The DCB has been in a BusRelations reply, so PnP owns it. */
+	boolean_t	dcb_reported;
+	/*
+	 * A later reply left it out, so the next IRP_MN_REMOVE_DEVICE
+	 * deletes it.
+	 */
+	boolean_t	dcb_missing;
 	/*
 	 * Set on a MOUNT_TYPE_DCB that was not built from a device we
 	 * created (root-on-ZFS: the kernel hands us the real partition
@@ -212,6 +214,7 @@ void vfs_mount_remove(mount_t *mp);
 int vfs_mount_count(void);
 void vfs_mount_setarray(void **array, int max);
 void vfs_mount_iterate(int (*func)(void *, void *), void *);
+boolean_t vfs_mount_retire(mount_t *mp);
 boolean_t vfs_mount_member(void *member);
 void vfs_set_mountedon(mount_t *mp, char *rootpath);
 const char *vfs_mountedon(mount_t *mp);

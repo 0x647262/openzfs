@@ -787,6 +787,55 @@ zfs_release_mount(mount_t *zmo)
 	}
 }
 
+/* Free a disk device. PnP must not know it, or be removing it. */
+void
+zfs_delete_disk_device(mount_t *dcb)
+{
+	PDEVICE_OBJECT device = dcb->FunctionalDeviceObject;
+
+	if (dcb->AttachedDevice != NULL)
+		IoDetachDevice(dcb->AttachedDevice);
+	zfs_release_mount(dcb);
+	IoDeleteDevice(device);
+}
+
+/*
+ * Take a disk device off the bus. Once a BusRelations reply has named it,
+ * it is PnP's: it stays on the mount list, a later reply leaves it out, and
+ * it is deleted in the IRP_MN_REMOVE_DEVICE that follows. Deleting it
+ * before that crashes when PnP closes its own handle on it. Wait for the
+ * removal so that the device name is free again, but not while handling
+ * IRP_MN_MOUNT_VOLUME.
+ */
+static void
+zfs_remove_disk_device(mount_t *dcb, boolean_t wait)
+{
+	ZFS_DRIVER_EXTENSION(WIN_DriverObject, DriverExtension);
+	PDEVICE_OBJECT device = dcb->FunctionalDeviceObject;
+
+	/* PnP may delete the device as soon as it is marked */
+	ObReferenceObject(device);
+
+	/* It may stay a while: no new mount, no new opens */
+	vfs_setflags(dcb, MNT_UNMOUNTING);
+
+	if (!vfs_mount_retire(dcb)) {
+		vfs_mount_remove(dcb);
+		zfs_delete_disk_device(dcb);
+	} else {
+		IoInvalidateDeviceRelations(
+		    DriverExtension->PhysicalDeviceObject, BusRelations);
+		if (wait) {
+			LARGE_INTEGER timeout;
+			timeout.QuadPart = -10000000LL * 10;
+			/* An open handle on the device delays the removal */
+			(void) KeWaitForSingleObject(&dcb->device_deleted_event,
+			    Executive, KernelMode, FALSE, &timeout);
+		}
+	}
+	ObDereferenceObject(device);
+}
+
 void
 InitVpb(__in PVPB Vpb, __in PDEVICE_OBJECT VolumeDevice, mount_t *zmo)
 {
@@ -1259,6 +1308,20 @@ out:
 	return (Status);
 }
 
+/* Clear *priv if this mount is that dataset, and not going away. */
+static int
+find_mounted_name(void *arg, void *priv)
+{
+	mount_t *dcb = arg;
+	const char **name = priv;
+
+	if (dcb->ascii_name == NULL || vfs_isunmount(dcb) ||
+	    strcmp((const char *)dcb->ascii_name, *name) != 0)
+		return (0);
+	*name = NULL;
+	return (1);
+}
+
 int
 zfs_windows_mount_impl(const char *name, char *value, size_t valuelen,
     uint64_t mountflags)
@@ -1347,6 +1410,16 @@ zfs_windows_mount_impl(const char *name, char *value, size_t valuelen,
 			dprintf("IoCreateDeviceSecure returned %08lx\n",
 			    status);
 			if (status == STATUS_OBJECT_NAME_COLLISION) {
+				const char *wanted = name;
+				vfs_mount_iterate(find_mounted_name, &wanted);
+				/*
+				 * The device of an earlier mount that PnP has
+				 * not removed yet.
+				 */
+				if (wanted != NULL) {
+					FreeUnicodeString(&diskDeviceName);
+					return (SET_ERROR(EBUSY));
+				}
 				/*
 				 * Device already exists:
 				 * snapshot already mounted.
@@ -1371,6 +1444,8 @@ zfs_windows_mount_impl(const char *name, char *value, size_t valuelen,
 
 		// Get ready to wait for the volume mounted notification
 		KeInitializeEvent((PRKEVENT)&zmo_dcb->volume_mounted_event,
+		    NotificationEvent, FALSE);
+		KeInitializeEvent((PRKEVENT)&zmo_dcb->device_deleted_event,
 		    NotificationEvent, FALSE);
 
 		zfs_vfs_uuid_gen(name, zmo_dcb->rawuuid);
@@ -1541,14 +1616,9 @@ zfs_windows_mount_impl(const char *name, char *value, size_t valuelen,
 		// This mount failed, delete everything, try again.
 		dprintf("Timeout waiting for AddDevice\n");
 		// DbgBreakPoint();
-		vfs_set_mountedon(zmo_dcb, NULL);
-		vfs_mount_remove(zmo_dcb);
 		IoDeleteSymbolicLink(&zmo_dcb->symlink_name);
 		IoDeleteSymbolicLink(&zmo_dcb->arc_name);
-		zfs_release_mount(zmo_dcb);
-		if (zmo_dcb->AttachedDevice)
-			IoDetachDevice(zmo_dcb->AttachedDevice);
-		IoDeleteDevice(diskDeviceObject);
+		zfs_remove_disk_device(zmo_dcb, B_TRUE);
 
 		retry++;
 		if (retry >= 4) {
@@ -2008,11 +2078,7 @@ matched_mount(PIRP Irp, PDEVICE_OBJECT DeviceToMount,
 		    &dcb->deviceInterfaceName, FALSE);
 		IoDeleteSymbolicLink(&dcb->symlink_name);
 		IoDeleteSymbolicLink(&dcb->arc_name);
-		if (dcb->AttachedDevice)
-			IoDetachDevice(dcb->AttachedDevice);
-		vfs_mount_remove(dcb);
-		zfs_release_mount(dcb);
-		IoDeleteDevice(dcb->FunctionalDeviceObject);
+		zfs_remove_disk_device(dcb, B_FALSE);
 		return (STATUS_UNRECOGNIZED_VOLUME);
 	}
 
@@ -2358,6 +2424,10 @@ mount_add_device(PDRIVER_OBJECT DriverObject,
 		return;
 	}
 
+	/* Announce no interfaces for a device that is going */
+	if (zmo->dcb_del_pending)
+		return;
+
 	zmo->PhysicalDeviceObject = PhysicalDeviceObject;
 #if 1
 	status = IoRegisterDeviceInterface(PhysicalDeviceObject,
@@ -2634,7 +2704,6 @@ zfs_windows_unmount_impl(const char *datasetname)
 	zfsvfs_t *zfsvfs;
 	boolean_t wasmounted = B_FALSE;
 	int error = EBUSY;
-	ZFS_DRIVER_EXTENSION(WIN_DriverObject, DriverExtension);
 
 	if (getzfsvfs_mounted(datasetname, &zfsvfs) == 0) {
 
@@ -2832,8 +2901,8 @@ zfs_windows_unmount_impl(const char *datasetname)
 		ZFS_TEARDOWN_EXIT(zfsvfs, FTAG);
 
 		dprintf("%s: calling zfs_vfs_unmount\n", __func__);
-		error = zfs_vfs_unmount(zmo, 0, NULL);
-		dprintf("%s: zfs_vfs_unmount %d\n", __func__, error);
+		int zfs_error = zfs_vfs_unmount(zmo, 0, NULL);
+		dprintf("%s: zfs_vfs_unmount %d\n", __func__, zfs_error);
 
 		IoAcquireVpbSpinLock(&irql);
 		if (wasmounted)
@@ -2841,51 +2910,10 @@ zfs_windows_unmount_impl(const char *datasetname)
 		zmo->vpb->DeviceObject = NULL;
 		IoReleaseVpbSpinLock(irql);
 
-		// dcb has physical and functional
-		// There should also be a diskDevice above us to release.
-		if (zmo_dcb != NULL) {
-
-			// Vpb should be set to NULL before Detach, or
-			// PnpFindMountableDevice() might return it as
-			// mounted (and BSOD in PnpLockMountableDevice())
-			if (!zmo_dcb->real_device_borrowed)
-				zmo_dcb->FunctionalDeviceObject->Vpb = NULL;
-			vfs_mount_remove(zmo_dcb);
-
-			if (zmo_dcb->AttachedDevice) {
-				IoDetachDevice(zmo_dcb->AttachedDevice);
-				zmo_dcb->AttachedDevice = NULL;
-			}
-
-			// Release strings in zmo, then zmo w/ IoDeleteDevice()
-			zfs_release_mount(zmo_dcb);
-
-			if (zmo_dcb->real_device_borrowed) {
-				/*
-				 * Not our device: drop the reference taken at
-				 * mount, and free the kmem-allocated DCB.
-				 */
-				if (zmo_dcb->PhysicalDeviceObject)
-					ObDereferenceObject(
-					    zmo_dcb->PhysicalDeviceObject);
-				kmem_free(zmo_dcb, sizeof (mount_t));
-				zmo_dcb = NULL;
-			}
-
-			// Physical and Functional are same for DCB
-			if (zmo_dcb != NULL &&
-			    zmo_dcb->PhysicalDeviceObject !=
-			    zmo_dcb->FunctionalDeviceObject) {
-				IoDeleteDevice(zmo_dcb->FunctionalDeviceObject);
-			}
-#if 1
-			if (zmo_dcb != NULL && zmo_dcb->PhysicalDeviceObject) {
-				zmo_dcb->PhysicalDeviceObject->Vpb = NULL;
-				IoDeleteDevice(zmo_dcb->PhysicalDeviceObject);
-			}
-#endif
-			zmo_dcb = NULL;
-		}
+		// Vpb should be set to NULL before the device goes, or
+		// PnpFindMountableDevice() might return it as
+		// mounted (and BSOD in PnpLockMountableDevice())
+		zmo_dcb->FunctionalDeviceObject->Vpb = NULL;
 
 		// Release strings in zmo, then zmo by calling IoDeleteDevice()
 		if (zmo->VolumeDeviceObject) {
@@ -2896,17 +2924,17 @@ zfs_windows_unmount_impl(const char *datasetname)
 			zmo = NULL;
 		}
 
-		// Make Windows recheck what child devices are left.
-		IoInvalidateDeviceRelations(
-		    DriverExtension->PhysicalDeviceObject, BusRelations);
-
+		/* zfs_vfs_unmount() frees zfsvfs when it succeeds */
+		if (zfs_error != 0)
+			zfsvfs->z_vfs = NULL;
 		error = 0;
 
 out_unlock:
 		// counter to getzfvfs
-		zfsvfs->z_vfs = NULL;
 		vfs_unbusy(NULL);
 
+		/* Last, holding nothing: waits for PnP */
+		zfs_remove_disk_device(zmo_dcb, B_TRUE);
 	}
 	return (error);
 }

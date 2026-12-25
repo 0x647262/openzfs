@@ -128,6 +128,22 @@ vfs_mount_setarray(void **array, int max)
 	mutex_exit(&mount_list_lock);
 }
 
+/*
+ * Mark a disk device as going. Returns whether PnP has been given it; under
+ * the list lock, as that is where BusRelations replies are built.
+ */
+boolean_t
+vfs_mount_retire(mount_t *mp)
+{
+	boolean_t reported;
+
+	mutex_enter(&mount_list_lock);
+	mp->dcb_del_pending = B_TRUE;
+	reported = mp->dcb_reported;
+	mutex_exit(&mount_list_lock);
+	return (reported);
+}
+
 void
 vfs_mount_iterate(int (*func)(void *, void *), void *priv)
 {
@@ -306,9 +322,10 @@ vfs_has_mount(const char *rpath)
 	    node = list_next(&mount_list, node)) {
 		/*
 		 * Not a mountpoint until the mount has completed: the mount
-		 * worker still replaces whatever is at that path.
+		 * worker still replaces whatever is at that path. Nor once
+		 * unmounted, while PnP has yet to remove the device.
 		 */
-		if (rpath && node->mounted_on &&
+		if (rpath && node->mounted_on && !node->dcb_del_pending &&
 		    KeReadStateEvent((PRKEVENT)&node->volume_mounted_event) &&
 		    strcmp(rpath, node->mounted_on) == 0) {
 			mutex_exit(&mount_list_lock);

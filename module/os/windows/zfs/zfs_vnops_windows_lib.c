@@ -6391,6 +6391,37 @@ SendBusRelationsRequest(PDEVICE_OBJECT STOR_DeviceObject,
 }
 #endif
 
+struct bus_reply {
+	PDEVICE_RELATIONS relations;
+	ULONG max;
+};
+
+/* Runs with the mount list locked, see vfs_mount_retire(). */
+static int
+report_disk_device(void *arg, void *priv)
+{
+	mount_t *dcb = arg;
+	struct bus_reply *reply = priv;
+	PDEVICE_RELATIONS relations = reply->relations;
+
+	if (dcb->dcb_del_pending) {
+		/* Leaving out a device PnP has tells it that it is gone */
+		dcb->dcb_missing = dcb->dcb_reported;
+		return (0);
+	}
+	if (relations->Count >= reply->max)
+		return (1);
+	if (dcb->FunctionalDeviceObject != NULL) {
+		dprintf("mount %p : FDO %p\n",
+		    dcb, dcb->FunctionalDeviceObject);
+		dcb->dcb_reported = B_TRUE;
+		ObReferenceObject(dcb->FunctionalDeviceObject);
+		relations->Objects[relations->Count++] =
+		    dcb->FunctionalDeviceObject;
+	}
+	return (0);
+}
+
 NTSTATUS
 QueryDeviceRelations(PDEVICE_OBJECT DeviceObject, PIRP *PIrp,
     PIO_STACK_LOCATION IrpSp)
@@ -6459,31 +6490,15 @@ QueryDeviceRelations(PDEVICE_OBJECT DeviceObject, PIRP *PIrp,
 
 		DeviceRelations->Count = 0;
 
-		if (count == 0)
-			goto out;
-
-		vfs_mount_setarray((void **)DeviceRelations->Objects, count);
-
-		// Loop array, and grab reference and increment if valid.
-		// linked list will only leave NULL at end, not start/middle.
-		// list is of mounts, so fetch DeviceObjects.
 		// ChatGPT says returning PDO here is more proper, but I can not
 		// get AddDevice() to be called if I do. Returning FDO works.
-		for (int i = 0; i < count; i++) {
-			mount_t *mount;
-			mount = (mount_t *)DeviceRelations->Objects[i];
-			DeviceRelations->Objects[i] = NULL;
-			if (mount == NULL || !mount->FunctionalDeviceObject)
-				continue;
-			dprintf("mount %p : FDO %p\n",
-			    mount, mount->FunctionalDeviceObject);
-			DeviceRelations->Objects[DeviceRelations->Count] =
-			    mount->FunctionalDeviceObject;
-//			    mount->PhysicalDeviceObject;
-			ObReferenceObject(
-			    DeviceRelations->Objects[DeviceRelations->Count]);
-			DeviceRelations->Count++;
-		}
+		/*
+		 * Only the bus has these children. A disk device naming them
+		 * would become the parent of a later mount.
+		 */
+		struct bus_reply reply = { DeviceRelations, count };
+		if (zmo->type == MOUNT_TYPE_BUS)
+			vfs_mount_iterate(report_disk_device, &reply);
 
 out:
 		if (StorportRelations) // Count can be 0.
