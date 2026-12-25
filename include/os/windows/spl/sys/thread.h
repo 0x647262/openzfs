@@ -28,6 +28,26 @@ typedef struct _KTHREAD kthread_t;
 typedef struct _KTHREAD thread_t;
 
 /*
+ * A registry watch on its own thread, which calls changed() after a value
+ * under key changes. spl_regwatch_start() takes the key handle over. Once
+ * spl_regwatch_stop() has returned nothing of the watch is pending, queued or
+ * running, so a driver must call it before its image can be unloaded.
+ */
+typedef struct spl_regwatch {
+	HANDLE key;
+	BOOLEAN subtree;
+	void (*changed)(void *);
+	void *arg;
+	KEVENT stop;
+	PKTHREAD thread;
+	IO_STATUS_BLOCK iosb;
+} spl_regwatch_t;
+
+extern void spl_regwatch_start(spl_regwatch_t *rw, HANDLE key,
+    BOOLEAN subtree, void (*changed)(void *), void *arg);
+extern void spl_regwatch_stop(spl_regwatch_t *rw);
+
+/*
  * Thread interfaces
  */
 #define	TP_MAGIC	0x53535353

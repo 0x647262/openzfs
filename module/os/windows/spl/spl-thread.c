@@ -149,3 +149,83 @@ current_is_reclaim_thread(void)
 {
 	return (0);
 }
+
+static void
+spl_regwatch_thread(void *arg)
+{
+	spl_regwatch_t *rw = arg;
+	OBJECT_ATTRIBUTES oa;
+	HANDLE handle = NULL;
+	PVOID objects[2] = { &rw->stop, NULL };
+	BOOLEAN pending = FALSE;
+
+	InitializeObjectAttributes(&oa, NULL, OBJ_KERNEL_HANDLE, NULL, NULL);
+
+	if (NT_SUCCESS(ZwCreateEvent(&handle, EVENT_ALL_ACCESS, &oa,
+	    SynchronizationEvent, FALSE)) &&
+	    NT_SUCCESS(ObReferenceObjectByHandle(handle, EVENT_ALL_ACCESS,
+	    *ExEventObjectType, KernelMode, &objects[1], NULL))) {
+		while (NT_SUCCESS(ZwNotifyChangeKey(rw->key, handle, NULL,
+		    NULL, &rw->iosb, REG_NOTIFY_CHANGE_LAST_SET, rw->subtree,
+		    NULL, 0, TRUE))) {
+			pending = KeWaitForMultipleObjects(2, objects, WaitAny,
+			    Executive, KernelMode, FALSE, NULL, NULL) ==
+			    STATUS_WAIT_0;
+			if (pending)
+				break;
+			rw->changed(rw->arg);
+		}
+	}
+
+	/* Closing the key completes a pending notification. */
+	ZwClose(rw->key);
+	if (pending)
+		(void) KeWaitForSingleObject(objects[1], Executive, KernelMode,
+		    FALSE, NULL);
+
+	if (objects[1] != NULL)
+		ObDereferenceObject(objects[1]);
+	if (handle != NULL)
+		ZwClose(handle);
+}
+
+void
+spl_regwatch_start(spl_regwatch_t *rw, HANDLE key, BOOLEAN subtree,
+    void (*changed)(void *), void *arg)
+{
+	OBJECT_ATTRIBUTES oa;
+	HANDLE thread;
+
+	rw->key = key;
+	rw->subtree = subtree;
+	rw->changed = changed;
+	rw->arg = arg;
+	rw->thread = NULL;
+	if (key == NULL)
+		return;
+
+	KeInitializeEvent(&rw->stop, NotificationEvent, FALSE);
+	InitializeObjectAttributes(&oa, NULL, OBJ_KERNEL_HANDLE, NULL, NULL);
+	if (!NT_SUCCESS(PsCreateSystemThread(&thread, THREAD_ALL_ACCESS, &oa,
+	    NULL, NULL, spl_regwatch_thread, rw))) {
+		ZwClose(key);
+		return;
+	}
+	VERIFY(NT_SUCCESS(ObReferenceObjectByHandle(thread, SYNCHRONIZE,
+	    *PsThreadType, KernelMode, (PVOID *)&rw->thread, NULL)));
+	ZwClose(thread);
+}
+
+void
+spl_regwatch_stop(spl_regwatch_t *rw)
+{
+	if (rw->thread == NULL)
+		return;
+
+	KeSetEvent(&rw->stop, 0, FALSE);
+	/* The thread runs code of this driver until it has terminated. */
+	(void) KeWaitForSingleObject(rw->thread, Executive, KernelMode, FALSE,
+	    NULL);
+	ObDereferenceObject(rw->thread);
+	rw->thread = NULL;
+}

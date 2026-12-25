@@ -52,6 +52,7 @@ extern void zfs_kmod_fini(void);
 extern void zfs_rootpool_boot_init(void);
 extern void sysctl_os_init(PUNICODE_STRING RegistryPath);
 extern void sysctl_os_all(PUNICODE_STRING RegistryPath);
+extern void sysctl_os_watch(void);
 extern void sysctl_os_fini(void);
 
 extern int  zvol_os_register_module(void);
@@ -63,11 +64,6 @@ extern void saveBuffer(void);
 #endif
 
 PDRIVER_OBJECT WIN_DriverObject = NULL;
-
-extern _Function_class_(IO_WORKITEM_ROUTINE)
-void __stdcall
-sysctl_os_registry_change(DEVICE_OBJECT *DeviceObject,
-    PVOID Parameter);
 
 void
 OpenZFS_Fini(PDRIVER_OBJECT DriverObject)
@@ -170,9 +166,7 @@ DriverEntry(_In_ PDRIVER_OBJECT DriverObject,
 	zfs_vfsops_init();
 
 	/* Start monitoring Registry for changes */
-	if (DriverExtension->fsDiskDeviceObject)
-		sysctl_os_registry_change(DriverExtension->fsDiskDeviceObject,
-		    pRegistryPath);
+	sysctl_os_watch();
 
 	zvol_os_register_module();
 

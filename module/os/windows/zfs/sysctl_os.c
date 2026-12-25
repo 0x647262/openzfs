@@ -28,8 +28,8 @@
 #include <sys/dsl_pool.h>
 
 /* Wait for Registry changes */
-static WORK_QUEUE_ITEM *wqi = NULL;
 static HANDLE registry_notify_fd = NULL;
+static spl_regwatch_t sysctl_os_watch_state;
 static UNICODE_STRING sysctl_os_RegistryPath;
 
 void sysctl_os_init(PUNICODE_STRING RegistryPath);
@@ -465,40 +465,19 @@ sysctl_os_all(PUNICODE_STRING RegistryPath)
 	sysctl_os_fix();
 }
 
-_Function_class_(IO_WORKITEM_ROUTINE) void __stdcall
-sysctl_os_registry_change(DEVICE_OBJECT *DeviceObject, PVOID Parameter)
+static void
+sysctl_os_registry_change(void *arg)
 {
-	PUNICODE_STRING RegistryPath = Parameter;
+	sysctl_os_all(arg);
+}
 
-	IO_STATUS_BLOCK iosb;
-
-	/* TODO: migrate to ExAllocatePool2 + IoQueueWorkItem */
-	if (wqi != NULL) {
-		ExFreePoolWithTag(wqi, '!SFZ');
-		wqi = NULL;
-	}
-
-	// open if first time here
-	if (registry_notify_fd == NULL)
-		return;
-
+/* Apply the registry once more, then again after every change to it. */
+void
+sysctl_os_watch(void)
+{
 	sysctl_os_all(&sysctl_os_RegistryPath);
-
-
-	wqi = ExAllocatePoolWithTag(PagedPool,
-	    sizeof (WORK_QUEUE_ITEM), '!SFZ');
-	if (wqi != NULL) {
-		ExInitializeWorkItem(wqi, (PVOID)sysctl_os_registry_change,
-		    &sysctl_os_RegistryPath);
-		// Arm / Re-Arm
-		ZwNotifyChangeKey(registry_notify_fd,
-		    NULL,
-		    (PVOID)wqi,
-		    (PVOID)DelayedWorkQueue,
-		    &iosb,
-		    REG_NOTIFY_CHANGE_LAST_SET,
-		    TRUE, NULL, 0, TRUE);
-	}
+	spl_regwatch_start(&sysctl_os_watch_state, registry_notify_fd, TRUE,
+	    sysctl_os_registry_change, &sysctl_os_RegistryPath);
 }
 
 void
@@ -516,15 +495,10 @@ sysctl_os_init(PUNICODE_STRING RegistryPath)
 void
 sysctl_os_fini(void)
 {
-	HANDLE fd = registry_notify_fd;
-
-	dprintf("%s: closed. No updates from now.\n", __func__);
-
+	spl_regwatch_stop(&sysctl_os_watch_state);
 	registry_notify_fd = NULL;
 
-	if (fd != 0) {
-		sysctl_os_close_registry(fd);
-	}
+	dprintf("%s: closed. No updates from now.\n", __func__);
 
 	RtlFreeUnicodeString(&sysctl_os_RegistryPath);
 

@@ -152,19 +152,7 @@ extern uchar_t zfs_cbuf_save[];
 #define	ZVOL_CBUF_DEFAULT	L"Set this to 1 to save cbuf"
 
 static HANDLE zvol_reg_fd = NULL;
-static WORK_QUEUE_ITEM zvol_reg_wqi;
-static IO_STATUS_BLOCK zvol_reg_iosb;
-static volatile LONG zvol_reg_inflight = 0;
-static KEVENT zvol_reg_idle;
-
-static void zvol_registry_arm(void);
-
-static void
-zvol_registry_done(void)
-{
-	if (InterlockedDecrement(&zvol_reg_inflight) == 0)
-		KeSetEvent(&zvol_reg_idle, 0, FALSE);
-}
+static spl_regwatch_t zvol_reg_watch;
 
 static void
 zvol_registry_set(PCWSTR text, ULONG chars)
@@ -210,30 +198,10 @@ zvol_registry_check(void)
 }
 
 static void
-zvol_registry_change(PVOID Parameter)
+zvol_registry_change(void *arg)
 {
-	UNREFERENCED_PARAMETER(Parameter);
-
-	if (zvol_reg_fd != NULL) {
-		zvol_registry_check();
-		zvol_registry_arm();
-	}
-	zvol_registry_done();
-}
-
-static void
-zvol_registry_arm(void)
-{
-	if (zvol_reg_fd == NULL)
-		return;
-
-	ExInitializeWorkItem(&zvol_reg_wqi, zvol_registry_change, NULL);
-	KeClearEvent(&zvol_reg_idle);
-	InterlockedIncrement(&zvol_reg_inflight);
-	if (!NT_SUCCESS(ZwNotifyChangeKey(zvol_reg_fd, NULL,
-	    (PVOID)&zvol_reg_wqi, (PVOID)DelayedWorkQueue, &zvol_reg_iosb,
-	    REG_NOTIFY_CHANGE_LAST_SET, FALSE, NULL, 0, TRUE)))
-		zvol_registry_done();
+	(void) arg;
+	zvol_registry_check();
 }
 
 static void
@@ -243,8 +211,6 @@ zvol_registry_init(PUNICODE_STRING pRegistryPath)
 	UNICODE_STRING name;
 	UCHAR buf[sizeof (KEY_VALUE_PARTIAL_INFORMATION) + 64];
 	ULONG len;
-
-	KeInitializeEvent(&zvol_reg_idle, NotificationEvent, TRUE);
 
 	InitializeObjectAttributes(&oa, pRegistryPath,
 	    OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
@@ -261,22 +227,15 @@ zvol_registry_init(PUNICODE_STRING pRegistryPath)
 		zvol_registry_set(ZVOL_CBUF_DEFAULT,
 		    (ULONG)wcslen(ZVOL_CBUF_DEFAULT));
 
-	zvol_registry_arm();
+	spl_regwatch_start(&zvol_reg_watch, zvol_reg_fd, FALSE,
+	    zvol_registry_change, NULL);
 }
 
 static void
 zvol_registry_fini(void)
 {
-	HANDLE fd = zvol_reg_fd;
-
+	spl_regwatch_stop(&zvol_reg_watch);
 	zvol_reg_fd = NULL;
-	if (fd == NULL)
-		return;
-
-	/* Closing completes the pending notify; wait for it to drain. */
-	ZwClose(fd);
-	KeWaitForSingleObject(&zvol_reg_idle, Executive, KernelMode, FALSE,
-	    NULL);
 }
 
 int (*pzvol_os_read_zv)(zvol_state_t *zv, zfs_uio_t *uio,
@@ -577,9 +536,6 @@ OpenZVOLUnloadRoutine(IN PDRIVER_OBJECT DriverObject)
 		OpenZVOL_DriverObject = NULL;
 		IoDeleteDevice(dev);
 	}
-
-	zvol_registry_fini();
-	finiDbgCircularBuffer();
 }
 
 NTSTATUS
@@ -691,6 +647,35 @@ StopUnloadDriver(IN PDRIVER_OBJECT DriverObject,
 	return (STATUS_SUCCESS);
 }
 
+static PDRIVER_UNLOAD Storport_DriverUnload = NULL;
+
+/*
+ * Storport owns DriverUnload, so this wraps it. It is the one routine that
+ * always runs before the image is unloaded, whether or not an adapter was
+ * ever started or removed, so the image-wide state ends here.
+ */
+static void
+OpenZVOL_Fini(PDRIVER_OBJECT DriverObject)
+{
+	KdPrintEx((DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL, "OpenZVOL_Fini\n"));
+
+	/*
+	 * Tear down the \Device\OpenZVOL communication device before our code
+	 * pages are freed.  Without this, the OpenZFS.sys polling thread
+	 * (zvol_os_wait_openzvol) can call IoGetDeviceObjectPointer, find the
+	 * device still in the namespace, and have the kernel dispatch an IRP
+	 * into our freed code — which produces a 0xCE bugcheck.
+	 * A registration by OpenZFS must not keep the device here.
+	 */
+	pzvol_os_read_zv = NULL;
+	OpenZVOLUnloadRoutine(NULL);
+
+	zvol_registry_fini();
+	finiDbgCircularBuffer();
+
+	Storport_DriverUnload(DriverObject);
+}
+
 NTSTATUS
 DriverEntry(_In_ PDRIVER_OBJECT DriverObject,
     _In_ PUNICODE_STRING pRegistryPath)
@@ -706,7 +691,11 @@ DriverEntry(_In_ PDRIVER_OBJECT DriverObject,
 	dprintf("OpenZVOL: DriverEntry\n");
 
 	// Init storport
-	zvol_start(DriverObject, pRegistryPath);
+	if (NT_SUCCESS(zvol_start(DriverObject, pRegistryPath)) &&
+	    DriverObject->DriverUnload != NULL) {
+		Storport_DriverUnload = DriverObject->DriverUnload;
+		DriverObject->DriverUnload = OpenZVOL_Fini;
+	}
 
 	/*
 	 * So I have had a difficult time trying to stop Storport from
@@ -739,25 +728,4 @@ DriverEntry(_In_ PDRIVER_OBJECT DriverObject,
 
 	dprintf("OpenZVOL: DriverEntry completed.\n");
 	return (STATUS_SUCCESS);
-}
-
-/* storport has its own Unload, so we can't */
-void
-OpenZVOL_Fini(PDRIVER_OBJECT DriverObject)
-{
-	(void) DriverObject;
-	KdPrintEx((DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL, "OpenZVOL_Fini\n"));
-
-	/*
-	 * Storport is unloading.  Tear down the \Device\OpenZVOL communication
-	 * device before our code pages are freed.  Without this, the
-	 * OpenZFS.sys polling thread (zvol_os_wait_openzvol) can call
-	 * IoGetDeviceObjectPointer, find the device still in the namespace,
-	 * and have the kernel dispatch an IRP into our freed code — which
-	 * produces a 0xCE bugcheck.
-	 */
-	OpenZVOLUnloadRoutine(NULL);
-
-	KdPrintEx((DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
-	    "OpenZVOL: Goodbye.\n"));
 }
