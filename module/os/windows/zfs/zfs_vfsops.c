@@ -2101,6 +2101,13 @@ zfs_suspend_fs(zfsvfs_t *zfsvfs)
 {
 	int error;
 
+	/*
+	 * A rollback or receive discards the cache afterwards, so write it
+	 * out first. Best effort: a rollback discards these writes anyway,
+	 * and must work when the flush fails for lack of space.
+	 */
+	(void) vnode_flush_mount(zfsvfs->z_vfs);
+
 	if ((error = zfsvfs_teardown(zfsvfs, B_FALSE)) != 0)
 		return (error);
 
@@ -2190,6 +2197,17 @@ bail:
 			zfs_vfs_unmount(zfsvfs->z_vfs, 0, NULL);
 	}
 	return (err);
+}
+
+/*
+ * A rollback or receive replaced the data under a resumed file system:
+ * reload what Windows keeps beside its znodes. Takes no teardown lock, see
+ * zfs_vnode_reload().
+ */
+void
+zfs_reload_fs(zfsvfs_t *zfsvfs)
+{
+	(void) vnode_iterate(zfsvfs->z_vfs, zfs_vnode_reload);
 }
 
 

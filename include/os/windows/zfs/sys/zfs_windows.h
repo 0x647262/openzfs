@@ -206,6 +206,7 @@ extern void acl_trivial_access_masks(mode_t mode, boolean_t isdir,
 extern void zfs_save_ntsecurity(struct vnode *vp);
 extern void zfs_load_ntsecurity(struct vnode *vp);
 extern void zfs_remove_ntsecurity(struct vnode *vp);
+extern int zfs_vnode_reload(struct vnode *vp);
 
 extern struct vnode *zfs_parent(struct vnode *);
 extern void *MapUserBuffer(PIRP, ULONG, LOCK_OPERATION, PMDL *);

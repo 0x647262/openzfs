@@ -5198,6 +5198,10 @@ zfs_ioc_rollback(const char *fsname, nvlist_t *innvl, nvlist_t *outnvl)
 			    outnvl);
 			resume_err = zfs_resume_fs(zfsvfs, ds);
 			error = error ? error : resume_err;
+#ifdef _WIN32
+			if (error == 0)
+				zfs_reload_fs(zfsvfs);
+#endif
 		}
 		zfs_vfs_rele(zfsvfs);
 	} else if (zvol_suspend(fsname, &zv) == 0) {
@@ -5963,6 +5967,11 @@ zfs_ioc_recv_impl(char *tofs, char *tosnap, const char *origin,
 				error = zfs_resume_fs(zfsvfs, ds);
 			}
 			error = error ? error : end_err;
+#ifdef _WIN32
+			/* zfs_end_fs() above leaves it unmounted. */
+			if (error == 0 && !zfsvfs->z_unmounted)
+				zfs_reload_fs(zfsvfs);
+#endif
 			zfs_vfs_rele(zfsvfs);
 		} else if (zvol_suspend(tofs, &zv) == 0) {
 			error = dmu_recv_end(&drc, zvol_tag(zv));

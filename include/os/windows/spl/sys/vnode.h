@@ -97,6 +97,8 @@ struct vnode {
 	void *v_data;
 	REPARSE_DATA_BUFFER *v_reparse;
 	SECURITY_DESCRIPTOR *security_descriptor;
+	/* replaced descriptor that readers may still use; freed with vnode */
+	void *security_retired;
 
 	uint32_t v_flags;
 	uint32_t v_iocount; // Short term holds
@@ -500,7 +502,8 @@ void *vnode_sectionpointer(vnode_t *vp);
 void *vnode_security(vnode_t *vp);
 vnode_t *vnode_parent(vnode_t *vp);
 void vnode_setparent(vnode_t *vp, vnode_t *dvp);
-void vnode_setsecurity(vnode_t *vp, void *sd);
+/* returns the replaced descriptor, which is now the caller's */
+void *vnode_setsecurity(vnode_t *vp, void *sd);
 void vnode_couplefileobject(vnode_t *vp, FILE_OBJECT *fileobject,
     uint64_t size);
 void vnode_decouplefileobject(vnode_t *vp, FILE_OBJECT *fileobject);
@@ -535,6 +538,8 @@ int vnode_get_reparse_point(struct vnode *vp, REPARSE_DATA_BUFFER **rpp,
 
 int vflush(struct mount *mp, struct vnode *skipvp, int flags);
 void vnode_purge_ccmgr_vnodes(struct mount *mp);
+int vnode_iterate(struct mount *mp, int (*func)(struct vnode *));
+int vnode_flush_mount(struct mount *mp);
 int vnode_fileobject_add(vnode_t *vp, void *fo);
 int vnode_fileobject_remove(vnode_t *vp, void *fo);
 int vnode_fileobject_empty(vnode_t *vp, int locked);

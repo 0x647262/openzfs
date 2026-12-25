@@ -2187,10 +2187,11 @@ vnode_umount_preflight(struct mount *mp, struct vnode *skipvp, int flags)
 /*
  * Set the Windows SecurityPolicy
  */
-void
+void *
 vnode_setsecurity(vnode_t *vp, void *sd)
 {
-	vp->security_descriptor = sd;
+	return (InterlockedExchangePointer(
+	    (PVOID *)&vp->security_descriptor, sd));
 }
 
 void *
@@ -2688,4 +2689,88 @@ void
 vnode_setunlink(struct vnode *vp, uint32_t set)
 {
 	vp->v_unlink = set;
+}
+
+/*
+ * Call func for each vnode of the mount and return the first error.
+ * vnode_all_list_lock is dropped around the call, so func may enter the
+ * Cache Manager and ZFS. The iocount keeps the vnode, and with it our
+ * place in the list.
+ */
+int
+vnode_iterate(struct mount *mp, int (*func)(struct vnode *))
+{
+	struct vnode *vp, *held = NULL;
+	/* Vnodes made from here on are skipped, or a busy mount never ends. */
+	uint64_t newest = vnode_vid_counter;
+	int error = 0;
+
+	mutex_enter(&vnode_all_list_lock);
+	for (vp = list_head(&vnode_all_list); vp != NULL;
+	    vp = list_next(&vnode_all_list, vp)) {
+		if (vp->v_mount != mp || vp->v_id > newest)
+			continue;
+
+		vnode_lock(vp);
+		/*
+		 * A MARKTERM vnode with nothing cached may already be in
+		 * zfs_vnop_reclaim().
+		 */
+		if ((vp->v_flags & VNODE_DEAD) ||
+		    ((vp->v_flags & VNODE_MARKTERM) &&
+		    vp->SectionObjectPointers.SharedCacheMap == NULL &&
+		    vp->SectionObjectPointers.DataSectionObject == NULL &&
+		    vp->SectionObjectPointers.ImageSectionObject == NULL)) {
+			vnode_unlock(vp);
+			continue;
+		}
+		atomic_inc_32(&vp->v_iocount);
+		vnode_unlock(vp);
+		mutex_exit(&vnode_all_list_lock);
+
+		/* May reclaim, so not under the list lock. */
+		if (held != NULL)
+			VN_RELE(held);
+		held = vp;
+
+		int err = func(vp);
+		if (error == 0)
+			error = err;
+
+		mutex_enter(&vnode_all_list_lock);
+	}
+	mutex_exit(&vnode_all_list_lock);
+
+	if (held != NULL)
+		VN_RELE(held);
+
+	return (error);
+}
+
+static int
+vnode_flush_one(struct vnode *vp)
+{
+	IO_STATUS_BLOCK iosb = { 0 };
+
+	/* A terminating vnode refuses the paging write. */
+	if (vnode_isdir(vp) || vnode_isrecycled(vp) ||
+	    vp->SectionObjectPointers.DataSectionObject == NULL)
+		return (0);
+
+	CcFlushCache(&vp->SectionObjectPointers, NULL, 0, &iosb);
+
+	if (NT_SUCCESS(iosb.Status))
+		return (0);
+	/* An exceeded quota arrives as this status too. */
+	return (iosb.Status == STATUS_DISK_FULL ? ENOSPC : EIO);
+}
+
+/*
+ * Write the cached and mapped dirty pages of a mount into the DMU. The
+ * paging writes enter the file system: hold no ZFS lock.
+ */
+int
+vnode_flush_mount(struct mount *mp)
+{
+	return (vnode_iterate(mp, vnode_flush_one));
 }

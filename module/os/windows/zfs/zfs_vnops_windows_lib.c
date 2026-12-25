@@ -2920,11 +2920,6 @@ zfs_load_ntsecurity(struct vnode *vp)
 		return;
 
 
-	void *oldsd = vnode_security(vp);
-	vnode_setsecurity(vp, NULL);
-	if (oldsd)
-		ExFreePool(oldsd);
-
 	void *sd = ExAllocatePoolWithTag(PagedPool, retsize, 'ZSEC');
 	if (sd == NULL)
 		return;
@@ -2940,7 +2935,21 @@ zfs_load_ntsecurity(struct vnode *vp)
 	if (error == 0) {
 		if (RtlValidSecurityDescriptor(sd)) {
 			dprintf("%s: read NTSecurity\n", __func__);
-			vnode_setsecurity(vp, sd);
+			void *oldsd = vnode_security(vp);
+			if (oldsd != NULL &&
+			    RtlLengthSecurityDescriptor(oldsd) == retsize &&
+			    RtlEqualMemory(oldsd, sd, retsize)) {
+				ExFreePool(sd);
+				return;
+			}
+			/*
+			 * Readers of vnode_security() take no lock, so the
+			 * old one stays until the vnode goes. A second one
+			 * finds the slot taken and is leaked.
+			 */
+			oldsd = vnode_setsecurity(vp, sd);
+			(void) InterlockedCompareExchangePointer(
+			    &vp->security_retired, oldsd, NULL);
 			return;
 		}
 		dprintf("%s: invalid NTSecurity xattr\n", __func__);
@@ -2948,12 +2957,104 @@ zfs_load_ntsecurity(struct vnode *vp)
 	ExFreePool(sd);
 }
 
+/*
+ * Give the FCB and the Cache Manager the size of the reloaded znode.
+ */
+static void
+zfs_vnode_reload_size(struct vnode *vp, znode_t *zp)
+{
+	CC_FILE_SIZES ccfs;
+	LARGE_INTEGER eof;
+	PFILE_OBJECT fileobject;
+
+	eof.QuadPart = zp->z_size;
+
+	/*
+	 * Not FileHeader.Resource: the mapped page writer holds it while it
+	 * waits for PagingIoResource.
+	 */
+	ExAcquireResourceExclusiveLite(vp->FileHeader.PagingIoResource, TRUE);
+
+	/* A mapped file can not shrink, it keeps the old size. */
+	if (eof.QuadPart >= vp->FileHeader.FileSize.QuadPart ||
+	    MmCanFileBeTruncated(&vp->SectionObjectPointers, &eof)) {
+		vp->FileHeader.AllocationSize.QuadPart =
+		    P2ROUNDUP(zp->z_size, zp->z_blksz);
+		vp->FileHeader.FileSize = eof;
+		vp->FileHeader.ValidDataLength = eof;
+		/* Appends must not continue from the old size. */
+		(void) atomic_swap_64(&vp->z_eof_pending, 0);
+	}
+
+	ccfs.AllocationSize = vp->FileHeader.AllocationSize;
+	ccfs.FileSize = vp->FileHeader.FileSize;
+	ccfs.ValidDataLength = vp->FileHeader.ValidDataLength;
+
+	fileobject =
+	    CcGetFileObjectFromSectionPtrsRef(&vp->SectionObjectPointers);
+	if (fileobject != NULL) {
+		try {
+			CcSetFileSizes(fileobject, &ccfs);
+		} except(EXCEPTION_EXECUTE_HANDLER) {
+			dprintf("CcSetFileSizes threw exception %08lx\n",
+			    GetExceptionCode());
+		}
+		ObDereferenceObject(fileobject);
+	}
+
+	ExReleaseResourceLite(vp->FileHeader.PagingIoResource);
+}
+
+/*
+ * The objset under a mounted file system was rolled back or received into,
+ * and zfs_rezget() reloaded the znodes. Reload what Windows keeps beside
+ * them: cached pages, sizes and the security descriptor. Call without the
+ * teardown locks, as the Cache Manager waits for paging I/O which takes
+ * them.
+ */
+int
+zfs_vnode_reload(struct vnode *vp)
+{
+	znode_t *zp = VTOZ(vp);
+	PSECTION_OBJECT_POINTERS sop = &vp->SectionObjectPointers;
+
+	if (zp == NULL || zp->z_is_ctldir)
+		return (0);
+
+	if (!vnode_isdir(vp)) {
+		/* Wait for paging I/O in flight. */
+		ExAcquireResourceExclusiveLite(
+		    vp->FileHeader.PagingIoResource, TRUE);
+		ExReleaseResourceLite(vp->FileHeader.PagingIoResource);
+		/* Both fail, and keep the old pages, while mapped. */
+		(void) CcPurgeCacheSection(sop, NULL, 0, FALSE);
+		if (sop->ImageSectionObject != NULL)
+			(void) MmFlushImageSection(sop, MmFlushForWrite);
+	}
+
+	/*
+	 * zfs_rezget() found no object for this znode. Its pages are gone
+	 * now, so reads and writes of it fail.
+	 */
+	if (zp->z_sa_hdl == NULL)
+		return (0);
+
+	if (!vnode_isdir(vp))
+		zfs_vnode_reload_size(vp, zp);
+	vnode_clear_easize(vp);
+
+	/* Streams carry no descriptor. */
+	if (!(zp->z_pflags & ZFS_XATTR))
+		zfs_load_ntsecurity(vp);
+
+	return (0);
+}
+
 void
 zfs_remove_ntsecurity(struct vnode *vp)
 {
 	int error;
-	void *oldsd = vnode_security(vp);
-	vnode_setsecurity(vp, NULL);
+	void *oldsd = vnode_setsecurity(vp, NULL);
 	if (oldsd)
 		ExFreePool(oldsd);
 
@@ -3239,8 +3340,7 @@ zfs_attach_security(struct vnode *vp, struct vnode *dvp,
 		goto err;
 	}
 
-	void *oldsd = vnode_security(vp);
-	vnode_setsecurity(vp, newsd);
+	void *oldsd = vnode_setsecurity(vp, newsd);
 	if (oldsd)
 		ExFreePool(oldsd);
 

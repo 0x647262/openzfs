@@ -3169,6 +3169,9 @@ zfs_vnop_reclaim(struct vnode *vp)
 	if (sd != NULL)
 		ExFreePool(sd);
 	vnode_setsecurity(vp, NULL);
+	if (vp->security_retired != NULL)
+		ExFreePool(vp->security_retired);
+	vp->security_retired = NULL;
 
 	vp = NULL;
 
@@ -8894,8 +8897,8 @@ set_security(PDEVICE_OBJECT DeviceObject, PIRP Irp, PIO_STACK_LOCATION IrpSp)
 	struct vnode *vp = FileObject->FsContext;
 	zfs_ccb_t *zccb = FileObject->FsContext2;
 	VN_HOLD(vp);
-	PSECURITY_DESCRIPTOR oldsd;
-	oldsd = vnode_security(vp);
+	PSECURITY_DESCRIPTOR sd;
+	sd = vnode_security(vp);
 
 
 	// READONLY check here
@@ -8909,14 +8912,20 @@ set_security(PDEVICE_OBJECT DeviceObject, PIRP Irp, PIO_STACK_LOCATION IrpSp)
 	Status = SeSetSecurityDescriptorInfo(NULL,
 	    &IrpSp->Parameters.SetSecurity.SecurityInformation,
 	    IrpSp->Parameters.SetSecurity.SecurityDescriptor,
-	    (void **)&vp->security_descriptor,
+	    (void **)&sd,
 	    PagedPool,
 	    IoGetFileObjectGenericMapping());
 
 	if (!NT_SUCCESS(Status))
 		goto err;
 
-	ExFreePool(oldsd);
+	/*
+	 * A rollback may have replaced the descriptor read above, and keeps
+	 * it on the vnode. Free only what comes out here.
+	 */
+	void *oldsd = vnode_setsecurity(vp, sd);
+	if (oldsd != NULL)
+		ExFreePool(oldsd);
 
 	// Now, we might need to update ZFS ondisk information
 	vattr_t vattr;
