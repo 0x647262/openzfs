@@ -151,7 +151,8 @@ extern int	zfs_vnop_mount(PDEVICE_OBJECT DiskDevice, PIRP Irp,
 extern int	zfs_build_path(znode_t *start_zp, znode_t *start_parent,
     char **fullpath, uint32_t *returnsize, uint32_t *start_zp_offset);
 extern int	zfs_build_path_stream(znode_t *start_zp, znode_t *start_parent,
-    char **fullpath, uint32_t *returnsize, uint32_t *start_zp_offset, char *);
+    const char *walked, char **fullpath, uint32_t *returnsize,
+    uint32_t *start_zp_offset, char *);
 
 extern int	xattr_protected(const char *name);
 extern int	xattr_stream(const char *name);
@@ -178,7 +179,7 @@ extern int zfs_init_cache(FILE_OBJECT *fo, struct vnode *vp,
     CC_FILE_SIZES *ccfs);
 extern void zfs_couplefileobject(vnode_t *vp, vnode_t *dvp, FILE_OBJECT *,
     uint64_t size, zfs_ccb_t **ccb, uint64_t alloc, ACCESS_MASK, char *stream,
-    PIRP Irp);
+    PIRP Irp, const char *walked);
 extern void zfs_decouplefileobject(vnode_t *vp, FILE_OBJECT *fileobject);
 
 /* zfs_vnop_windows_lib.h */
@@ -198,7 +199,7 @@ extern NTSTATUS zfs_setunlink_ex(FILE_OBJECT *fo, vnode_t *dvp, boolean_t,
 extern NTSTATUS zfs_setunlink_masked(FILE_OBJECT *fo, vnode_t *dvp);
 extern int zfs_find_dvp_vp(zfsvfs_t *, char *, int finalpartmaynotexist,
     int finalpartmustnotexist, char **lastname, struct vnode **dvpp,
-    struct vnode **vpp, int flags, ULONG options, cred_t *cr);
+    struct vnode **vpp, int flags, ULONG options, cred_t *cr, char **path);
 extern void spl_fill_cred_from_irp(cred_t *cr, PIRP Irp);
 extern ULONG get_reparse_tag(znode_t *zp);
 extern void acl_trivial_access_masks(mode_t mode, boolean_t isdir,

@@ -2503,16 +2503,31 @@ failed:
  *
  */
 int
-zfs_build_path_stream(znode_t *start_zp, znode_t *start_parent, char **fullpath,
-    uint32_t *returnsize, uint32_t *start_zp_offset, char *stream)
+zfs_build_path_stream(znode_t *start_zp, znode_t *start_parent,
+    const char *walked, char **fullpath, uint32_t *returnsize,
+    uint32_t *start_zp_offset, char *stream)
 {
-	int error;
+	int error = 0;
 
 	if (start_zp == NULL)
 		return (EINVAL);
 
-	error = zfs_build_path(start_zp, start_parent, fullpath,
-	    returnsize, start_zp_offset);
+	if (walked != NULL) {
+		/*
+		 * The open already walked the name (empty for the root), so
+		 * the directories are not searched for it again.
+		 */
+		if (*fullpath != NULL)
+			kmem_free(*fullpath, *returnsize);
+		*fullpath = kmem_asprintf("%s",
+		    walked[0] != '\0' ? walked : "\\");
+		*returnsize = strlen(*fullpath) + 1;
+		*start_zp_offset = walked[0] != '\0' ?
+		    strrchr(*fullpath, '\\') + 1 - *fullpath : 0;
+	} else {
+		error = zfs_build_path(start_zp, start_parent, fullpath,
+		    returnsize, start_zp_offset);
+	}
 
 	if (!error && stream) {
 		// name + ":" + streamname + null
@@ -4305,7 +4320,7 @@ set_file_link_information(PDEVICE_OBJECT DeviceObject, PIRP Irp,
 		filename = &filename[6];
 
 	error = zfs_find_dvp_vp(zfsvfs, filename, 1, 0, &remainder, &tdvp,
-	    &tvp, 0, 0, fccb != NULL ? &fccb->cred : NULL);
+	    &tvp, 0, 0, fccb != NULL ? &fccb->cred : NULL, NULL);
 	if (error) {
 		if (RootFileObject)
 			ObDereferenceObject(RootFileObject);
@@ -4529,7 +4544,7 @@ set_file_rename_information(PDEVICE_OBJECT DeviceObject, PIRP Irp,
 		VN_HOLD(tdvp);
 
 		error = zfs_find_dvp_vp(zfsvfs, filename, 1, 0, &remainder,
-		    &tdvp, &tvp, 0, 0, &fccb->cred);
+		    &tdvp, &tvp, 0, 0, &fccb->cred, NULL);
 
 		dFileObject = NULL; // Dont ObDereference later
 
@@ -4600,7 +4615,7 @@ set_file_rename_information(PDEVICE_OBJECT DeviceObject, PIRP Irp,
 			filename = tail;
 
 		error = zfs_find_dvp_vp(zfsvfs, filename, 1, 0, &remainder,
-		    &tdvp, &tvp, 0, 0, &fccb->cred);
+		    &tdvp, &tvp, 0, 0, &fccb->cred, NULL);
 		if (error) {
 			Status = STATUS_OBJECTID_NOT_FOUND;
 			tdvp = NULL; // did not hold, dont rele

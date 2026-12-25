@@ -2098,7 +2098,7 @@ matched_mount(PIRP Irp, PDEVICE_OBJECT DeviceToMount,
 			if (zfs_zget(zfsvfs, zfsvfs->z_root, &zp) == 0) {
 				zfs_couplefileobject(ZTOV(zp), NULL,
 				    vcb->root_file, 0ULL, &zccb, 0ULL, 0, NULL,
-				    Irp);
+				    Irp, NULL);
 				zrele(zp);
 			}
 			vcb->root_file->Vpb = vpb;

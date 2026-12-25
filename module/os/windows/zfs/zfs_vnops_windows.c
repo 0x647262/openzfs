@@ -422,7 +422,7 @@ zfs_init_cache(FILE_OBJECT *fo, struct vnode *vp, CC_FILE_SIZES *ccfs)
 void
 zfs_couplefileobject(vnode_t *vp, vnode_t *dvp, FILE_OBJECT *fileobject,
     uint64_t size, zfs_ccb_t **ccb, uint64_t alloc, ACCESS_MASK access,
-    char *stream, PIRP Irp)
+    char *stream, PIRP Irp, const char *walked)
 {
 	zfs_ccb_t *zccb;
 	znode_t *zp = NULL;
@@ -517,7 +517,7 @@ zfs_couplefileobject(vnode_t *vp, vnode_t *dvp, FILE_OBJECT *fileobject,
 		if (!error) {
 			// Build from gparent, ie the filename,
 			// after it appends stream name.
-			zfs_build_path_stream(dzp, NULL,
+			zfs_build_path_stream(dzp, NULL, walked,
 			    &zccb->z_name_cache,
 			    &zccb->z_name_len,
 			    &zccb->z_name_offset, stream);
@@ -526,56 +526,11 @@ zfs_couplefileobject(vnode_t *vp, vnode_t *dvp, FILE_OBJECT *fileobject,
 	} else {
 
 		zfs_build_path_stream(VTOZ(vp), dvp ? VTOZ(dvp) : NULL,
+		    walked,
 		    &zccb->z_name_cache,
 		    &zccb->z_name_len,
 		    &zccb->z_name_offset,
 		    stream);
-
-		/*
-		 * For hardlinks (z_links > 1), zfs_build_path resolves the
-		 * inode's primary name via ZAP lookup, which may differ from
-		 * the name the caller used to open this file.  Override
-		 * z_name_cache with the verbatim FileObject->FileName so that
-		 * FileNameInformation, FileNormalizedNameInformation, and
-		 * directory-change notifications all reflect the opened link
-		 * name rather than an arbitrary alternate name for the inode.
-		 *
-		 * Streams are excluded: stream opens use a synthesised name
-		 * and the caller-supplied FileObject->FileName includes the
-		 * ":stream:$DATA" suffix, which needs separate handling.
-		 *
-		 * FILE_OPEN_BY_FILE_ID opens are excluded: FileName.Buffer
-		 * contains raw inode bytes, not a path.  The leading-backslash
-		 * check catches this since real paths always start with L'\\'.
-		 */
-		if (zp != NULL && zp->z_links > 1 && stream == NULL &&
-		    fileobject->FileName.Buffer != NULL &&
-		    fileobject->FileName.Length >= sizeof (WCHAR) &&
-		    fileobject->FileName.Buffer[0] == L'\\') {
-			ULONG bytes_needed =
-			    (fileobject->FileName.Length / sizeof (WCHAR))
-			    * 4 + 1;
-			char *fo_name = kmem_alloc(bytes_needed, KM_SLEEP);
-			ULONG fo_len = 0;
-			NTSTATUS ns = RtlUnicodeToUTF8N(fo_name,
-			    bytes_needed - 1, &fo_len,
-			    fileobject->FileName.Buffer,
-			    fileobject->FileName.Length);
-			if (NT_SUCCESS(ns) || ns == STATUS_SOME_NOT_MAPPED) {
-				fo_name[fo_len] = '\0';
-				if (zccb->z_name_cache != NULL)
-					kmem_free(zccb->z_name_cache,
-					    zccb->z_name_len);
-				zccb->z_name_cache = fo_name;
-				zccb->z_name_len = bytes_needed;
-				/* offset past the last backslash */
-				char *last_bs = strrchr(fo_name, '\\');
-				zccb->z_name_offset = last_bs ?
-				    (uint32_t)(last_bs - fo_name + 1) : 0;
-			} else {
-				kmem_free(fo_name, bytes_needed);
-			}
-		}
 	}
 
 	// Debug, remember what Vpb we returned
@@ -1217,6 +1172,71 @@ zfs_preflight_oplock_on_open_existing(
 
 /* End of oplock */
 
+/* Room for a walked name, the limit zfs_build_path() has too. */
+#define	ZFS_WALK_PATHLEN	(MAXPATHLEN * 2)
+
+/*
+ * A relative open walks from dvp: put the names above it in front. Only after
+ * the walk succeeded, a miss must not pay for the search. They are looked up
+ * afresh, a rename can have changed them since dvp was opened.
+ */
+static void
+zfs_walk_path_prefix(char **path, vnode_t *dvp)
+{
+	char *above = NULL;
+	uint32_t len = 0, offset = 0;
+	znode_t *zp;
+	zfsvfs_t *zfsvfs;
+	int error;
+
+	if (path == NULL || *path == NULL || dvp == NULL)
+		return;
+
+	zp = VTOZ(dvp);
+	zfsvfs = zp->z_zfsvfs;
+	/* A rollback or receive can be replacing the znode's handle. */
+	if (zfs_enter_verify_zp(zfsvfs, zp, FTAG) != 0) {
+		*path = NULL;
+		return;
+	}
+	error = zfs_build_path(zp, NULL, &above, &len, &offset);
+	zfs_exit(zfsvfs, FTAG);
+
+	if (error != 0) {
+		*path = NULL;
+		return;
+	}
+	if (strcmp(above, "\\") != 0) {
+		size_t n = strlen(above);
+		size_t walked = strlen(*path);
+
+		if (n + walked < ZFS_WALK_PATHLEN) {
+			memmove(*path + n, *path, walked + 1);
+			memcpy(*path, above, n);
+		} else {
+			*path = NULL;
+		}
+	}
+	kmem_free(above, len);
+}
+
+/*
+ * Add a component to the walked name, or give up on the name (the caller then
+ * falls back to zfs_build_path()) where a component does not name its parent's
+ * entry.
+ */
+static void
+zfs_walk_path_add(char **path, const char *name)
+{
+	if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) {
+		*path = NULL;
+		return;
+	}
+	(void) strlcat(*path, "\\", ZFS_WALK_PATHLEN);
+	if (strlcat(*path, name, ZFS_WALK_PATHLEN) >= ZFS_WALK_PATHLEN)
+		*path = NULL;
+}
+
 /*
  * Attempt to parse 'filename', descending into filesystem.
  * If start "dvp" is passed in, it is expected to have a HOLD
@@ -1240,7 +1260,7 @@ zfs_preflight_oplock_on_open_existing(
 int
 zfs_find_dvp_vp(zfsvfs_t *zfsvfs, char *filename, int finalpartmaynotexist,
     int finalpartmustnotexist, char **lastname, struct vnode **dvpp,
-    struct vnode **vpp, int flags, ULONG options, cred_t *cr)
+    struct vnode **vpp, int flags, ULONG options, cred_t *cr, char **path)
 {
 	int error = ENOENT;
 	znode_t *zp;
@@ -1275,6 +1295,13 @@ zfs_find_dvp_vp(zfsvfs_t *zfsvfs, char *filename, int finalpartmaynotexist,
 		if (VN_HOLD(dvp) != 0)
 			return (ESRCH);
 	}
+
+	/*
+	 * If asked, *path gets the walked name (empty for the root), with the
+	 * spelling found on disk, or NULL if it has to be searched for.
+	 */
+	if (path != NULL)
+		(*path)[0] = '\0';
 
 	fullstrlen = strlen(filename);
 
@@ -1318,6 +1345,19 @@ zfs_find_dvp_vp(zfsvfs_t *zfsvfs, char *filename, int finalpartmaynotexist,
 			VN_RELE(ZTOV(zp));
 			error = ENOENT;
 		}
+
+		/*
+		 * zfs_lookup() left the on-disk spelling in namebuffer. A
+		 * missing final part is the name it may be created with.
+		 */
+		if (path != NULL && *path != NULL) {
+			if (error == 0 && zfsctl_is_node(zp))
+				*path = NULL;
+			else
+				zfs_walk_path_add(path,
+				    error == 0 ? namebuffer : word);
+		}
+
 		if (error != 0) {
 			// If we are creating a file, or looking up parent,
 			// allow it not to exist
@@ -1352,6 +1392,9 @@ zfs_find_dvp_vp(zfsvfs_t *zfsvfs, char *filename, int finalpartmaynotexist,
 			if (lastname)
 				*lastname = brkt;
 
+			/* Nothing is coupled to it, do not pay for a name. */
+			if (path != NULL)
+				*path = NULL;
 			if (dvpp != NULL)
 				*dvpp = dvp;
 			if (vpp != NULL)
@@ -1436,6 +1479,7 @@ zfs_find_dvp_vp(zfsvfs_t *zfsvfs, char *filename, int finalpartmaynotexist,
 
 	}
 
+	zfs_walk_path_prefix(path, *dvpp);
 	if (dvpp != NULL)
 		*dvpp = dvp;
 	if (vpp != NULL)
@@ -1457,8 +1501,10 @@ zfs_find_dvp_vp(zfsvfs_t *zfsvfs, char *filename, int finalpartmaynotexist,
  */
 int
 zfs_vnop_lookup_impl(PIRP Irp, PIO_STACK_LOCATION IrpSp, mount_t *zmo,
-    char *filename, xvattr_t *xvap)
+    char *filename, char *walkbuf, xvattr_t *xvap)
 {
+	/* The name of what was walked, in walkbuf, see zfs_find_dvp_vp() */
+	char *walked = NULL;
 	int error;
 	cred_t cr_buf;
 	cred_t *cr = &cr_buf;
@@ -1628,7 +1674,7 @@ zfs_vnop_lookup_impl(PIRP Irp, PIO_STACK_LOCATION IrpSp, mount_t *zmo,
 
 		zfs_couplefileobject(dvp, NULL, FileObject, 0ULL, &zccb,
 		    Irp->Overlay.AllocationSize.QuadPart, DesiredAccess,
-		    stream_name, Irp);
+		    stream_name, Irp, NULL);
 
 		VN_RELE(dvp);
 
@@ -1712,7 +1758,7 @@ zfs_vnop_lookup_impl(PIRP Irp, PIO_STACK_LOCATION IrpSp, mount_t *zmo,
 					    Irp->
 					    Overlay.AllocationSize.QuadPart,
 					    DesiredAccess,
-					    stream_name, Irp);
+					    stream_name, Irp, NULL);
 					VN_RELE(vp);
 
 					Irp->IoStatus.Information = FILE_OPENED;
@@ -1755,7 +1801,7 @@ zfs_vnop_lookup_impl(PIRP Irp, PIO_STACK_LOCATION IrpSp, mount_t *zmo,
 				    0ULL, &zccb,
 				    Irp->Overlay.AllocationSize.QuadPart,
 				    DesiredAccess,
-				    stream_name, Irp);
+				    stream_name, Irp, NULL);
 				VN_RELE(dvp);
 			} else {
 				Irp->IoStatus.Information = 0;
@@ -1790,7 +1836,7 @@ zfs_vnop_lookup_impl(PIRP Irp, PIO_STACK_LOCATION IrpSp, mount_t *zmo,
 				zfs_couplefileobject(vp, NULL, FileObject,
 				    zp->z_size, &zccb,
 				    Irp->Overlay.AllocationSize.QuadPart,
-				    DesiredAccess, NULL, Irp);
+				    DesiredAccess, NULL, Irp, NULL);
 				VN_RELE(vp);
 				Irp->IoStatus.Information = FILE_OPENED;
 				return (STATUS_SUCCESS);
@@ -1858,10 +1904,12 @@ zfs_vnop_lookup_impl(PIRP Irp, PIO_STACK_LOCATION IrpSp, mount_t *zmo,
 				flags |= LOOKUP_NO_AUTOMOUNT;
 
 			// If we have dvp, it is HELD
+			walked = walkbuf;
 			error = zfs_find_dvp_vp(zfsvfs, filename,
 			    (CreateFile || OpenTargetDirectory),
 			    (CreateDisposition == FILE_CREATE),
-			    &finalname, &dvp, &vp, flags, Options, cr);
+			    &finalname, &dvp, &vp, flags, Options, cr,
+			    &walked);
 
 		}
 
@@ -1942,7 +1990,7 @@ zfs_vnop_lookup_impl(PIRP Irp, PIO_STACK_LOCATION IrpSp, mount_t *zmo,
 				    &zccb,
 				    Irp->Overlay.AllocationSize.QuadPart,
 				    DesiredAccess,
-				    stream_name, Irp);
+				    stream_name, Irp, walked);
 			}
 #endif
 			VN_RELE(vp);
@@ -2060,7 +2108,7 @@ zfs_vnop_lookup_impl(PIRP Irp, PIO_STACK_LOCATION IrpSp, mount_t *zmo,
 			    &zccb,
 			    Irp->Overlay.AllocationSize.QuadPart,
 			    DesiredAccess,
-			    stream_name, Irp);
+			    stream_name, Irp, NULL);
 			if (DeleteOnClose)
 				Status = zfs_setunlink_masked(FileObject, NULL);
 			if (Status == STATUS_SUCCESS)
@@ -2253,7 +2301,7 @@ zfs_vnop_lookup_impl(PIRP Irp, PIO_STACK_LOCATION IrpSp, mount_t *zmo,
 			    &zccb,
 			    Irp->Overlay.AllocationSize.QuadPart,
 			    DesiredAccess,
-			    stream_name, Irp);
+			    stream_name, Irp, walked);
 
 			if (DeleteOnClose)
 				Status = zfs_setunlink_masked(FileObject, dvp);
@@ -2631,7 +2679,7 @@ zfs_vnop_lookup_impl(PIRP Irp, PIO_STACK_LOCATION IrpSp, mount_t *zmo,
 				    allocation_size,
 				    granted_access ?
 				    granted_access : DesiredAccess,
-				    stream_name, Irp);
+				    stream_name, Irp, walked);
 				if (replacing && (CreateDisposition ==
 				    FILE_SUPERSEDE || CreateDisposition ==
 				    FILE_OVERWRITE_IF))
@@ -2750,7 +2798,7 @@ zfs_vnop_lookup_impl(PIRP Irp, PIO_STACK_LOCATION IrpSp, mount_t *zmo,
 		    &zccb,
 		    Irp->Overlay.AllocationSize.QuadPart,
 		    granted_access ? granted_access : DesiredAccess,
-		    stream_name, Irp);
+		    stream_name, Irp, walked);
 
 		if (DeleteOnClose)
 			Status = zfs_setunlink_masked(FileObject, NULL);
@@ -2778,7 +2826,7 @@ zfs_vnop_lookup_impl(PIRP Irp, PIO_STACK_LOCATION IrpSp, mount_t *zmo,
 		    &zccb,
 		    Irp->Overlay.AllocationSize.QuadPart,
 		    granted_access ? granted_access : DesiredAccess,
-		    stream_name, Irp);
+		    stream_name, Irp, walked);
 
 		// Now that vp is set, check delete
 		if (DeleteOnClose)
@@ -2856,6 +2904,7 @@ zfs_vnop_lookup(PIRP Irp, PIO_STACK_LOCATION IrpSp, mount_t *zmo)
 
 	// Allocate space to hold name, must be freed from here on
 	filename = kmem_alloc(PATH_MAX, KM_SLEEP);
+	char *walkbuf = kmem_alloc(ZFS_WALK_PATHLEN, KM_SLEEP);
 
 	// Deal with ExtraCreateParameters
 #if defined(NTDDI_WIN10_RS5) && (NTDDI_VERSION >= NTDDI_WIN10_RS5)
@@ -3031,6 +3080,8 @@ zfs_vnop_lookup(PIRP Irp, PIO_STACK_LOCATION IrpSp, mount_t *zmo)
 						    AuxiliaryBuffer =
 						    (void *)rpb;
 						kmem_free(filename, PATH_MAX);
+						kmem_free(walkbuf,
+						    ZFS_WALK_PATHLEN);
 						return (STATUS_REPARSE);
 					}
 				}
@@ -3041,7 +3092,8 @@ zfs_vnop_lookup(PIRP Irp, PIO_STACK_LOCATION IrpSp, mount_t *zmo)
 	do {
 
 		// Call ZFS
-		status = zfs_vnop_lookup_impl(Irp, IrpSp, zmo, filename, &xva);
+		status = zfs_vnop_lookup_impl(Irp, IrpSp, zmo, filename,
+		    walkbuf, &xva);
 
 	} while (status == EAGAIN);
 
@@ -3054,6 +3106,7 @@ zfs_vnop_lookup(PIRP Irp, PIO_STACK_LOCATION IrpSp, mount_t *zmo)
 	 */
 	if (status == STATUS_PENDING) {
 		kmem_free(filename, PATH_MAX);
+		kmem_free(walkbuf, ZFS_WALK_PATHLEN);
 		return (STATUS_PENDING);
 	}
 
@@ -3123,6 +3176,7 @@ zfs_vnop_lookup(PIRP Irp, PIO_STACK_LOCATION IrpSp, mount_t *zmo)
 
 	// Free filename
 	kmem_free(filename, PATH_MAX);
+	kmem_free(walkbuf, ZFS_WALK_PATHLEN);
 
 	dprintf("%s: %s with %s\n", __func__,
 	    common_status_str(status),
@@ -9083,7 +9137,7 @@ volume_create(PDEVICE_OBJECT DeviceObject, PFILE_OBJECT FileObject,
 		    FileObject, zp->z_size, &zccb,
 		    AllocationSize,
 		    DesiredAccess,
-		    NULL, Irp);
+		    NULL, Irp, NULL);
 		// Undo the ref inside couplefileobject.
 		vnode_rele(vp);
 		atomic_inc_64(&zmo->volume_opens);
@@ -12851,7 +12905,7 @@ fastio_query_open(PIRP Irp,
 
 		spl_fill_cred_from_irp(&cr_buf, Irp);
 		error = zfs_find_dvp_vp(zfsvfs, filename, 0, 0,
-		    &lastname, &dvp, &vp, 0, 0, &cr_buf);
+		    &lastname, &dvp, &vp, 0, 0, &cr_buf, NULL);
 
 // Handle reparse, or return FALSE/FAIL?
 //		if (error == STATUS_REPARSE)
