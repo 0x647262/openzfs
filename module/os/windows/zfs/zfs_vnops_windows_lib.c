@@ -7457,9 +7457,10 @@ fsctl_set_zero_data(PDEVICE_OBJECT DeviceObject, PIRP Irp,
 	if (!FileObject)
 		return (STATUS_INVALID_PARAMETER);
 
-	if (fzdi->BeyondFinalZero.QuadPart <= fzdi->FileOffset.QuadPart) {
-		dprintf("BeyondFinalZero was <= to Offset (%I64x <= %I64x)\n",
-		    fzdi->BeyondFinalZero.QuadPart, fzdi->FileOffset.QuadPart);
+	if (fzdi->FileOffset.QuadPart < 0 ||
+	    fzdi->BeyondFinalZero.QuadPart < fzdi->FileOffset.QuadPart) {
+		dprintf("Bad range: offset %I64x beyond %I64x\n",
+		    fzdi->FileOffset.QuadPart, fzdi->BeyondFinalZero.QuadPart);
 		return (STATUS_INVALID_PARAMETER);
 	}
 
@@ -7538,6 +7539,12 @@ fsctl_set_zero_data(PDEVICE_OBJECT DeviceObject, PIRP Irp,
 
 	CcFlushCache(FileObject->SectionObjectPointer, NULL, 0, &iosb);
 
+	/* The purge below may drop the whole file, dirty pages included. */
+	if (!NT_SUCCESS(iosb.Status)) {
+		Status = iosb.Status;
+		goto end;
+	}
+
 	if (!vnode_isreg(vp)) {
 		dprintf("FileObject did not point to a file\n");
 		Status = STATUS_INVALID_PARAMETER;
@@ -7556,19 +7563,29 @@ fsctl_set_zero_data(PDEVICE_OBJECT DeviceObject, PIRP Irp,
 	}
 #endif
 
-	if ((uint64_t)fzdi->FileOffset.QuadPart >= zp->z_size) {
+	zfsvfs_t *zfsvfs = zp->z_zfsvfs;
+	if (zfsvfs->z_rdonly || vfs_isrdonly(zfsvfs->z_vfs) ||
+	    !spa_writeable(dmu_objset_spa(zfsvfs->z_os))) {
+		Status = STATUS_MEDIA_WRITE_PROTECTED;
+		goto end;
+	}
+
+	/* Zeroing never changes the size; both resources hold it still. */
+	start = fzdi->FileOffset.QuadPart;
+	end = MIN((uint64_t)fzdi->BeyondFinalZero.QuadPart, zp->z_size);
+
+	/* An empty range must not reach zfs_freesp(): length 0 truncates. */
+	if (start >= end) {
 		Status = STATUS_SUCCESS;
 		goto end;
 	}
 
-	Status = zfs_freesp(zp, fzdi->FileOffset.QuadPart,
-	    fzdi->BeyondFinalZero.QuadPart - fzdi->FileOffset.QuadPart,
-	    O_RDWR, TRUE);
+	Status = zfs_freesp(zp, start, end - start, O_RDWR, TRUE);
 
+	/* The purge length is a ULONG: purge the whole file if too long. */
 	BOOLEAN purged = CcPurgeCacheSection(FileObject->SectionObjectPointer,
-	    &fzdi->FileOffset,
-	    (ULONG)(fzdi->BeyondFinalZero.QuadPart - fzdi->FileOffset.QuadPart),
-	    FALSE);
+	    end - start > MAXULONG ? NULL : &fzdi->FileOffset,
+	    (ULONG)(end - start), FALSE);
 
 	/*
 	 * Pages that a user mapping holds cannot be purged, and would keep
@@ -7582,21 +7599,16 @@ fsctl_set_zero_data(PDEVICE_OBJECT DeviceObject, PIRP Irp,
 	    !MmCanFileBeTruncated(&vp->SectionObjectPointers,
 	    &fzdi->FileOffset)) {
 		LARGE_INTEGER pos = fzdi->FileOffset;
-		uint64_t zend = fzdi->BeyondFinalZero.QuadPart;
 		const ULONG chunk = 65536;
 		void *zbuf = NULL;
 
-		if (zend > zp->z_size)
-			zend = zp->z_size;
-
-		if (FileObject->PrivateCacheMap != NULL &&
-		    (uint64_t)pos.QuadPart < zend)
+		if (FileObject->PrivateCacheMap != NULL)
 			zbuf = ExAllocatePoolZero(PagedPool, chunk, 'ZdzF');
 
 		if (zbuf != NULL) {
 			__try {
-				while ((uint64_t)pos.QuadPart < zend) {
-					ULONG n = (ULONG)MIN(zend -
+				while ((uint64_t)pos.QuadPart < end) {
+					ULONG n = (ULONG)MIN(end -
 					    (uint64_t)pos.QuadPart, chunk);
 
 					if (!CcCopyWrite(FileObject, &pos, n,
