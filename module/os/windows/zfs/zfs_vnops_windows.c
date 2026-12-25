@@ -631,22 +631,61 @@ ends_with_suffix(PUNICODE_STRING name, PCWSTR suffix)
 	    suffix_len) == 0);
 }
 
-static void
+/*
+ * Length of the stored reparse data. That is the length of the SA symlink
+ * attribute, as z_size belongs to the file data or the directory entries.
+ * A znode without SA (ZPL version below 5) has only z_size to record it.
+ */
+static int
+get_reparse_size(znode_t *zp, size_t *size)
+{
+	zfsvfs_t *zfsvfs = zp->z_zfsvfs;
+	int len = 0;
+	int err;
+
+	if ((err = zfs_enter_verify_zp(zfsvfs, zp, FTAG)) != 0)
+		return (err);
+	mutex_enter(&zp->z_lock);
+	if (zp->z_is_sa) {
+		err = sa_size(zp->z_sa_hdl, SA_ZPL_SYMLINK(zfsvfs), &len);
+		*size = len;
+	} else {
+		*size = zp->z_size;
+	}
+	mutex_exit(&zp->z_lock);
+	zfs_exit(zfsvfs, FTAG);
+
+	return (err);
+}
+
+static int
 allocate_reparse(struct vnode *vp, char *finalname, char *stream_name, PIRP Irp)
 {
 	znode_t *zp;
 	REPARSE_DATA_BUFFER *rpb;
-	size_t size;
+	size_t size = 0;
+	int err = 0;
 	PIO_STACK_LOCATION IrpSp = IoGetCurrentIrpStackLocation(Irp);
 	PFILE_OBJECT FileObject = IrpSp->FileObject;
 
 	zp = VTOZ(vp);
 	// fix me, direct vp access
-	size = zfsctl_is_node(zp) ? vp->v_reparse_size :
-	    zp->z_size;
+	if (zfsctl_is_node(zp))
+		size = vp->v_reparse_size;
+	else
+		err = get_reparse_size(zp, &size);
+	/* Reserved is written below, so there must be a header */
+	if (err == 0 && size < REPARSE_DATA_BUFFER_HEADER_SIZE)
+		err = EIO;
+	if (err != 0)
+		return (err);
 	rpb = ExAllocatePoolWithTag(PagedPool,
 	    size, '!FSZ');
-	get_reparse_point_impl(zp, (char *)rpb, size, NULL);
+	err = get_reparse_point_impl(zp, (char *)rpb, size, NULL);
+	if (err != 0) {
+		ExFreePoolWithTag(rpb, '!FSZ');
+		return (err);
+	}
 
 	/*
 	 * Length, in bytes, of the unparsed portion of the
@@ -693,6 +732,7 @@ allocate_reparse(struct vnode *vp, char *finalname, char *stream_name, PIRP Irp)
 			rpb->Reserved = sizeof (WCHAR);
 	}
 #endif
+	return (0);
 }
 // Change if you want to debug SecurityDescriptors
 #if 1
@@ -1930,7 +1970,11 @@ zfs_vnop_lookup_impl(PIRP Irp, PIO_STACK_LOCATION IrpSp, mount_t *zmo,
 			 */
 			Irp->IoStatus.Information = 0;
 			Irp->IoStatus.Status = 0;
-			allocate_reparse(vp, finalname, stream_name, Irp);
+			/* STATUS_REPARSE without the data is not an answer */
+			int err = allocate_reparse(vp, finalname, stream_name,
+			    Irp);
+			if (err != 0)
+				error = zfs_error_to_ntstatus(err);
 
 			// should this only work on the final component?
 #if 0
@@ -4537,15 +4581,20 @@ get_reparse_point_impl(znode_t *zp, char *buffer, size_t bufferlen,
 				*returnlen = 0; // size
 		} else {
 			struct iovec iov;
+			size_t size = 0;
+
+			err = get_reparse_size(zp, &size);
+			if (err)
+				return (err);
 			iov.iov_base = (void *)buffer;
-			iov.iov_len = MIN(zp->z_size, bufferlen);
+			iov.iov_len = MIN(size, bufferlen);
 
 			zfs_uio_t uio;
 			zfs_uio_iovec_init(&uio, &iov, 1, 0, UIO_SYSSPACE,
 			    iov.iov_len, 0);
 			err = zfs_readlink(ZTOV(zp), &uio, NULL);
 			if (!err && returnlen)
-				*returnlen = zp->z_size - zfs_uio_resid(&uio);
+				*returnlen = size - zfs_uio_resid(&uio);
 		}
 	}
 	return (err);
@@ -4682,6 +4731,22 @@ set_reparse_point(PDEVICE_OBJECT DeviceObject, PIRP Irp,
 	if (zfsvfs->z_rdonly)
 		return (STATUS_MEDIA_WRITE_PROTECTED);
 
+	/* A POSIX symlink keeps its target where the reparse data would go */
+	if (vnode_islnk(vp))
+		return (STATUS_IO_REPARSE_TAG_MISMATCH);
+
+	/*
+	 * As on NTFS, a directory with entries takes no reparse point unless
+	 * the tag allows children. Our own dataset mounts are the exception:
+	 * they set a mount point from kernel mode and may cover a directory
+	 * that is not empty (overlay=on).
+	 */
+	if (vnode_isdir(vp) && !IsReparseTagDirectory(rdb->ReparseTag) &&
+	    !(Irp->RequestorMode == KernelMode &&
+	    rdb->ReparseTag == IO_REPARSE_TAG_MOUNT_POINT) &&
+	    !zfs_dirempty(zp))
+		return (STATUS_DIRECTORY_NOT_EMPTY);
+
 	znode_t *dzp = NULL;
 	int error;
 
@@ -4712,7 +4777,7 @@ set_reparse_point(PDEVICE_OBJECT DeviceObject, PIRP Irp,
 	// Set flags to indicate we are reparse point
 	zp->z_pflags |= ZFS_REPARSE;
 
-	// Start TX and save FLAGS, SIZE and SYMLINK to disk.
+	// Start TX and save FLAGS and SYMLINK to disk.
 	// This code should probably call zfs_symlink()
 top:
 	tx = dmu_tx_create(zfsvfs->z_os);
@@ -4736,16 +4801,17 @@ top:
 	    &zp->z_pflags, sizeof (zp->z_pflags), tx);
 
 	mutex_enter(&zp->z_lock);
-	if (zp->z_is_sa)
+	if (zp->z_is_sa) {
 		error = sa_update(zp->z_sa_hdl, SA_ZPL_SYMLINK(zfsvfs),
 		    buffer, inlen, tx);
-	else
+	} else {
 		zfs_sa_symlink(zp, buffer, inlen, tx);
+		/* see get_reparse_size() */
+		zp->z_size = inlen;
+		(void) sa_update(zp->z_sa_hdl, SA_ZPL_SIZE(zfsvfs),
+		    &zp->z_size, sizeof (zp->z_size), tx);
+	}
 	mutex_exit(&zp->z_lock);
-
-	zp->z_size = inlen;
-	(void) sa_update(zp->z_sa_hdl, SA_ZPL_SIZE(zfsvfs),
-	    &zp->z_size, sizeof (zp->z_size), tx);
 
 	dmu_tx_commit(tx);
 
@@ -4855,7 +4921,7 @@ delete_reparse_point(PDEVICE_OBJECT DeviceObject, PIRP Irp,
 	// Remove flags to indicate we are reparse point
 	zp->z_pflags &= ~ZFS_REPARSE;
 
-	// Start TX and save FLAGS, SIZE and SYMLINK to disk.
+	// Start TX and save FLAGS and SYMLINK to disk.
 	// This code should probably call zfs_symlink()
 top:
 	tx = dmu_tx_create(zfsvfs->z_os);
@@ -4892,12 +4958,13 @@ top:
 		    &symsize) == 0)
 			error = sa_remove(zp->z_sa_hdl, SA_ZPL_SYMLINK(zfsvfs),
 			    tx);
-	} else
+	} else {
 		zfs_sa_symlink(zp, buffer, 0, tx);
-
-	zp->z_size = 0;	// If dir size > 2 -> ENOTEMPTY
-	(void) sa_update(zp->z_sa_hdl, SA_ZPL_SIZE(zfsvfs),
-	    &zp->z_size, sizeof (zp->z_size), tx);
+		/* see get_reparse_size() */
+		zp->z_size = 0;
+		(void) sa_update(zp->z_sa_hdl, SA_ZPL_SIZE(zfsvfs),
+		    &zp->z_size, sizeof (zp->z_size), tx);
+	}
 
 	mutex_exit(&zp->z_lock);
 
