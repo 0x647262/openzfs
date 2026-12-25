@@ -4195,6 +4195,19 @@ zfs_truncate_open_file(PDEVICE_OBJECT DeviceObject, PFILE_OBJECT FileObject,
 	    end_of_file, B_FALSE, B_FALSE, allocation_size));
 }
 
+/* Ex flag bit, not defined for the _WIN32_WINNT we build with. */
+#define	ZFS_EX_REPLACE_IF_EXISTS	0x01
+
+/*
+ * flags is the first byte of a rename or link request: ReplaceIfExists,
+ * or with the Ex classes the low byte of Flags, which lies there.
+ */
+static boolean_t
+zfs_replace_if_exists(boolean_t ex, UCHAR flags)
+{
+	return ((ex ? flags & ZFS_EX_REPLACE_IF_EXISTS : flags) != 0);
+}
+
 // create hardlink by calling zfs_create
 NTSTATUS
 set_file_link_information(PDEVICE_OBJECT DeviceObject, PIRP Irp,
@@ -4624,6 +4637,21 @@ set_file_rename_information(PDEVICE_OBJECT DeviceObject, PIRP Irp,
 	if (use_fdvp_for_tdvp) {
 		tdvp = fdvp;
 		VERIFY0(VN_HOLD(tdvp));
+
+		/*
+		 * The I/O manager opens no target for a simple name, so
+		 * nothing has looked for an existing one yet. Look up this
+		 * one entry, without descending into a directory.
+		 */
+		znode_t *tzp = NULL;
+		error = zfs_lookup(VTOZ(tdvp), filename, &tzp,
+		    LOOKUP_NO_AUTOMOUNT, &fccb->cred, NULL, NULL);
+		if (error == 0) {
+			tvp = ZTOV(tzp);
+		} else if (error != ENOENT) {
+			error = zfs_error_to_ntstatus(error);
+			goto out;
+		}
 	}
 
 	/*
@@ -4635,24 +4663,25 @@ set_file_rename_information(PDEVICE_OBJECT DeviceObject, PIRP Irp,
 	 * file under another name are not this case.
 	 */
 	boolean_t same_file = B_FALSE;
+	int u8err = 0;
 	if (tvp != NULL && tvp == fvp && fdvp != NULL && tdvp == fdvp &&
 	    fccb->z_name_cache != NULL &&
-	    strcasecmp(&fccb->z_name_cache[fccb->z_name_offset],
-	    remainder ? remainder : filename) == 0)
+	    u8_strcmp(&fccb->z_name_cache[fccb->z_name_offset],
+	    remainder ? remainder : filename, 0,
+	    zfsvfs->z_norm | U8_TEXTPREP_TOUPPER, U8_UNICODE_LATEST,
+	    &u8err) == 0)
 		same_file = B_TRUE;
 
+	/* Another hard link of the file itself is not a collision. */
+	boolean_t own_link = tvp == fvp && !vnode_isdir(fvp) &&
+	    zp->z_links > 1;
+
 	// If we have a "tvp" here, then something exists where we are to rename
-	if (tvp && !same_file && !ExVariant && !ren->ReplaceIfExists) {
+	if (tvp && !same_file && !own_link &&
+	    !zfs_replace_if_exists(ExVariant, ren->ReplaceIfExists)) {
 		error = STATUS_OBJECT_NAME_COLLISION;
 		goto out;
 	}
-#if defined(FILE_RENAME_REPLACE_IF_EXISTS)
-	if (tvp && !same_file && ExVariant &&
-	    !(ren->Flags&FILE_RENAME_REPLACE_IF_EXISTS)) {
-		error = STATUS_OBJECT_NAME_COLLISION;
-		goto out;
-	}
-#endif
 	// May not rename over a file that is mmapped.
 	if (tvp && !same_file &&
 	    !MmFlushImageSection(&tvp->SectionObjectPointers,
