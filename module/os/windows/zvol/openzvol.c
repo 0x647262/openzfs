@@ -115,6 +115,8 @@ int zfs_flags = 0;
 
 PDRIVER_OBJECT Storport_DriverObject = NULL;
 static PDRIVER_OBJECT OpenZVOL_DriverObject = NULL;
+/* The I/O manager's routine for requests a driver does not handle. */
+static PDRIVER_DISPATCH OpenZVOL_InvalidRequest = NULL;
 static PDRIVER_OBJECT StopUnload_DriverObject = NULL;
 /*
  * The devices (and their symlinks) THIS image created. Unload must only
@@ -533,7 +535,6 @@ OpenZVOLUnloadRoutine(IN PDRIVER_OBJECT DriverObject)
 	if (OpenZVOL_DeviceObject != NULL) {
 		PDEVICE_OBJECT dev = OpenZVOL_DeviceObject;
 		OpenZVOL_DeviceObject = NULL;
-		OpenZVOL_DriverObject = NULL;
 		IoDeleteDevice(dev);
 	}
 }
@@ -563,6 +564,9 @@ OpenZVOLDriverInitialize(IN PDRIVER_OBJECT DriverObject,
 		IoDeleteDevice(deviceObject);
 		return (status);
 	}
+
+	/* Every entry of a new driver object holds it. */
+	OpenZVOL_InvalidRequest = DriverObject->MajorFunction[0];
 
 	for (int i = 0; i < IRP_MJ_MAXIMUM_FUNCTION; i++)
 		DriverObject->MajorFunction[i] = OpenZVOLNoCall;
@@ -666,9 +670,20 @@ OpenZVOL_Fini(PDRIVER_OBJECT DriverObject)
 	 * device still in the namespace, and have the kernel dispatch an IRP
 	 * into our freed code — which produces a 0xCE bugcheck.
 	 * A registration by OpenZFS must not keep the device here.
+	 *
+	 * OpenZFS keeps its handle, and the driver object of the device is
+	 * never deleted, so take every way into this image out of it.
 	 */
+	if (OpenZVOL_DriverObject != NULL) {
+		for (int i = 0; i <= IRP_MJ_MAXIMUM_FUNCTION; i++)
+			OpenZVOL_DriverObject->MajorFunction[i] =
+			    OpenZVOL_InvalidRequest;
+		OpenZVOL_DriverObject->DriverUnload = NULL;
+	}
 	pzvol_os_read_zv = NULL;
 	OpenZVOLUnloadRoutine(NULL);
+	/* No DEREGISTER will come to close this. */
+	UnpinMyAdapter();
 
 	zvol_registry_fini();
 	finiDbgCircularBuffer();
@@ -691,8 +706,9 @@ DriverEntry(_In_ PDRIVER_OBJECT DriverObject,
 	dprintf("OpenZVOL: DriverEntry\n");
 
 	// Init storport
-	if (NT_SUCCESS(zvol_start(DriverObject, pRegistryPath)) &&
-	    DriverObject->DriverUnload != NULL) {
+	zvol_start(DriverObject, pRegistryPath);
+	/* Whatever can unload the image has to go through OpenZVOL_Fini. */
+	if (DriverObject->DriverUnload != NULL) {
 		Storport_DriverUnload = DriverObject->DriverUnload;
 		DriverObject->DriverUnload = OpenZVOL_Fini;
 	}
