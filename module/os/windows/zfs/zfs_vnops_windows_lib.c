@@ -4079,6 +4079,9 @@ set_file_endoffile_information_impl(PDEVICE_OBJECT DeviceObject,
 		goto end;
 	}
 
+	boolean_t shrinks =
+	    new_end_of_file < (uint64_t)vp->FileHeader.FileSize.QuadPart;
+
 	/* Preserve NtCreateFile's requested allocation on overwrite-open. */
 	vp->FileHeader.AllocationSize.QuadPart =
 	    MAX(new_end_of_file, initial_allocation_size);
@@ -4094,6 +4097,13 @@ set_file_endoffile_information_impl(PDEVICE_OBJECT DeviceObject,
 			vp->FileHeader.ValidDataLength.QuadPart =
 			    new_end_of_file;
 	}
+	/*
+	 * zfs_write_wrap() appends at the larger of FileSize and
+	 * z_eof_pending. It takes no lock, so drop the latter only once the
+	 * smaller size is stored.
+	 */
+	if (shrinks)
+		(void) atomic_swap_64(&vp->z_eof_pending, 0);
 	ccfs.AllocationSize.QuadPart =
 	    vp->FileHeader.AllocationSize.QuadPart;
 	ccfs.FileSize.QuadPart =
