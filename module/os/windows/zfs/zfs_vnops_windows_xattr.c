@@ -84,9 +84,9 @@
  * It is somewhat confusing to mix Unix and Windows
  * error codes in here, so this file will stay in Unix
  * so future comparison with upstream sources will be
- * easier. Then just before returning from the get or
- * set functions, we change them to the expected Windows
- * STATUS codes.
+ * easier. Then just before returning from the set
+ * function, we change them to the expected Windows
+ * STATUS codes. The get and list callers do that.
  */
 NTSTATUS
 error_unix2win(int error)
@@ -244,8 +244,11 @@ zpl_xattr_filldir(struct vnode *dvp, zfs_uio_t *uio, const char *name,
 	    name_len + 1;
 	    // + readmax;
 
-	/* When resid is 0 only calculate the required size. */
-	if (uio == NULL || zfs_uio_resid(uio) == 0) {
+	/*
+	 * Without a buffer only calculate the required size. Neither resid
+	 * nor iovcnt tells, both reach 0 when a value fills the buffer.
+	 */
+	if (uio == NULL || zfs_uio_iov(uio) == NULL) {
 		zfs_uio_setoffset(uio, zfs_uio_offset(uio) +
 		    needed_total + readmax);
 		return (0);
@@ -303,8 +306,12 @@ zpl_xattr_filldir(struct vnode *dvp, zfs_uio_t *uio, const char *name,
 
 		// zfs_read(VTOZ(vp), &uio, 0, NULL);
 
+		retsize = 0;
 		error = zpl_xattr_get(dvp, name, uio,
 		    &retsize, NULL);
+		/* ENOENT would read as the end of a directory listing. */
+		if (error == ENOENT)
+			error = ENODATA;
 
 		// Set the valuelen, should this be the full
 		// value or what we would need?
@@ -734,7 +741,7 @@ zpl_xattr_get(struct vnode *ip, const char *name, zfs_uio_t *uio,
 	rw_exit(&zp->z_xattr_lock);
 	zfs_exit(zfsvfs, FTAG);
 
-	return (error_unix2win(error));
+	return (error);
 }
 
 static int

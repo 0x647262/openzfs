@@ -4312,7 +4312,6 @@ query_ea(PDEVICE_OBJECT DeviceObject, PIRP Irp, PIO_STACK_LOCATION IrpSp)
 	PMDL mdl = NULL;
 
 	// zfsvfs_t *zfsvfs = NULL;
-	int overflow = 0;
 
 	struct vnode *vp = NULL, *xdvp = NULL;
 
@@ -4387,8 +4386,8 @@ query_ea(PDEVICE_OBJECT DeviceObject, PIRP Irp, PIO_STACK_LOCATION IrpSp)
 	if (UserEaList != NULL) {
 
 		uint64_t offset = 0;
-		uint64_t current_index = 0;
 
+		/* A query by name has no scan position to resume from. */
 		do {
 			/* bounds check: offset is on INPUT list */
 			if (offset > UserEaListLength) {
@@ -4405,26 +4404,16 @@ query_ea(PDEVICE_OBJECT DeviceObject, PIRP Irp, PIO_STACK_LOCATION IrpSp)
 				return (STATUS_INVALID_PARAMETER);
 			}
 
-			/* scan until we get to the index wanted */
-			if (current_index >= start_index) {
+			error = zpl_xattr_filldir(vp, &uio, ea->EaName,
+			    ea->EaNameLength, &previous_ea);
 
-				error = zpl_xattr_filldir(vp, &uio, ea->EaName,
-				    ea->EaNameLength, &previous_ea);
+			/* NTFS returns an unknown name with an empty value. */
+			if (error == ENODATA)
+				error = 0;
 
-				if (error == ENOENT)
-					error = 0;
-				else if (error != 0)
-					break;
+			if (error != 0 || ReturnSingleEntry)
+				break;
 
-				if (ReturnSingleEntry) {
-					current_index++;
-					break;
-				}
-			}
-			// if (overflow != 0)
-			//	break;
-
-			current_index++;
 			offset += ea->NextEntryOffset;
 
 			if (ea->NextEntryOffset == 0)
@@ -4432,15 +4421,16 @@ query_ea(PDEVICE_OBJECT DeviceObject, PIRP Irp, PIO_STACK_LOCATION IrpSp)
 
 		} while (offset != 0);
 
-		if (current_index >= start_index)
-			zccb->ea_index = current_index;
+		if (error == 0)
+			spaceused = zfs_uio_offset(&uio);
 
 		/* ********************** */
 	} else {
 
 		zfs_uio_setindex(&uio, start_index);
-		Status = zpl_xattr_list(vp, &uio, (ssize_t *)&spaceused, NULL);
-		zccb->ea_index = zfs_uio_index(&uio);
+		error = zpl_xattr_list(vp, &uio, (ssize_t *)&spaceused, NULL);
+		if (error == 0)
+			zccb->ea_index = zfs_uio_index(&uio);
 	}
 
 
@@ -4450,11 +4440,14 @@ out:
 
 	Irp->IoStatus.Information = spaceused;
 
-	// Didn't fit even one
-	if (overflow)
-		Status = STATUS_BUFFER_OVERFLOW;
-	else if (spaceused == 0 && Status == 0)
+	/*
+	 * ENODATA here means a listed name had no readable value.
+	 * ERANGE becomes STATUS_BUFFER_OVERFLOW: all or nothing.
+	 */
+	if (error == ENODATA || (error == 0 && spaceused == 0))
 		Status = STATUS_NO_EAS_ON_FILE;
+	else if (error != 0)
+		Status = zfs_error_to_ntstatus(error);
 
 	UnMapUserBuffer(mdl);
 
