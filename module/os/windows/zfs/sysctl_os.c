@@ -37,6 +37,15 @@ void sysctl_os_init(PUNICODE_STRING RegistryPath);
 extern uint32_t spl_hostid;
 extern uint64_t	real_total_memory;
 
+/*
+ * What the Registry asks for, 0 meaning "compute it". Running pools read
+ * zfs_dirty_data_max and zfs_wrlog_data_max without locks, and a writer
+ * that meets a 0 there sleeps until dirty data changes, so the loader
+ * must not store it there. sysctl_os_fix() sets both.
+ */
+static uint64_t dirty_data_max_req;
+static uint64_t wrlog_data_max_req;
+
 HANDLE
 sysctl_os_open_registry(PUNICODE_STRING pRegistryPath)
 {
@@ -376,7 +385,12 @@ sysctl_os_process(PUNICODE_STRING pRegistryPath, ztunable_t *zt)
 					goto failed;
 				}
 
-				ZT_SET_VALUE(zt, &val, &len, &type);
+				if (zt->zt_ptr == &zfs_dirty_data_max)
+					dirty_data_max_req = *(uint64_t *)val;
+				else if (zt->zt_ptr == &zfs_wrlog_data_max)
+					wrlog_data_max_req = *(uint64_t *)val;
+				else
+					ZT_SET_VALUE(zt, &val, &len, &type);
 
 				if ((zt->zt_flag & ZT_FLAG_STATIC) &&
 				    strval != NULL) {
@@ -416,6 +430,7 @@ static void
 sysctl_os_fix(void)
 {
 	uint64_t allmem = arc_all_memory();
+	uint64_t dirty_max, wrlog_max;
 
 #ifdef __LP64__
 	if (zfs_dirty_data_max_max == 0)
@@ -427,17 +442,18 @@ sysctl_os_fix(void)
 		    allmem * zfs_dirty_data_max_max_percent / 100);
 #endif
 
-	if (zfs_dirty_data_max == 0) {
-		zfs_dirty_data_max = allmem *
-		    zfs_dirty_data_max_percent / 100;
-		zfs_dirty_data_max = MIN(zfs_dirty_data_max,
+	dirty_max = dirty_data_max_req;
+	if (dirty_max == 0) {
+		dirty_max = MIN(allmem * zfs_dirty_data_max_percent / 100,
 		    zfs_dirty_data_max_max);
 	}
 
-	if (zfs_wrlog_data_max == 0) {
-		zfs_wrlog_data_max = zfs_dirty_data_max * 2;
-	}
+	wrlog_max = wrlog_data_max_req;
+	if (wrlog_max == 0)
+		wrlog_max = dirty_max * 2;
 
+	zfs_dirty_data_max = dirty_max;
+	zfs_wrlog_data_max = wrlog_max;
 }
 
 /*
