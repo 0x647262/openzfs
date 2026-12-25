@@ -3533,8 +3533,8 @@ zfs_setunlink_ex(FILE_OBJECT *fo, vnode_t *dvp, boolean_t deleteonclose,
 	}
 
 	// If we are a dir, and have more than "." and "..", we
-	// are not empty.
-	if (S_ISDIR(zp->z_mode)) {
+	// are not empty. FILE_DELETE_ON_CLOSE decides that at cleanup.
+	if (S_ISDIR(zp->z_mode) && !deleteonclose) {
 
 		if (!zfs_dirempty(zp)) {
 			Status = STATUS_DIRECTORY_NOT_EMPTY;

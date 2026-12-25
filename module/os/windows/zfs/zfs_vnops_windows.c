@@ -9329,7 +9329,15 @@ zfs_fileobject_cleanup(PDEVICE_OBJECT DeviceObject, PIRP Irp,
 
 	// Promote to global delete
 	if (zccb && zccb->deleteonclose) {
-		if (zp != NULL && zp->z_links > 1) {
+		if (zp != NULL && S_ISDIR(zp->z_mode) && !zfsctl_is_node(zp)) {
+			/* As on NTFS, ignored if there are entries now. */
+			if (zfs_enter(zp->z_zfsvfs, FTAG) == 0) {
+				if (zfs_dirempty(zp))
+					vnode_setunlink(vp,
+					    DELETE_PENDING|DELETE_HIDDEN);
+				zfs_exit(zp->z_zfsvfs, FTAG);
+			}
+		} else if (zp != NULL && zp->z_links > 1) {
 			/*
 			 * Hardlink: only this specific directory entry is
 			 * being removed; the inode survives under its other
