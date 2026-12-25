@@ -4826,13 +4826,20 @@ delete_reparse_point(PDEVICE_OBJECT DeviceObject, PIRP Irp,
 		return (zfsctl_delete_reparse_point(zp));
 	}
 
+	/*
+	 * A POSIX symlink has no ZFS_REPARSE either, and keeps its target in
+	 * the attribute that is removed below.
+	 */
+	if (!(zp->z_pflags & ZFS_REPARSE)) {
+		VN_RELE(vp);
+		return (STATUS_NOT_A_REPARSE_POINT);
+	}
+
 	/* Tag in the request must match what is stored on the file. */
-	if (zp->z_pflags & ZFS_REPARSE) {
-		ULONG existing_tag = get_reparse_tag(zp);
-		if (existing_tag != 0 && rdb->ReparseTag != existing_tag) {
-			VN_RELE(vp);
-			return (STATUS_IO_REPARSE_TAG_MISMATCH);
-		}
+	ULONG existing_tag = get_reparse_tag(zp);
+	if (existing_tag != 0 && rdb->ReparseTag != existing_tag) {
+		VN_RELE(vp);
+		return (STATUS_IO_REPARSE_TAG_MISMATCH);
 	}
 
 	// Like zfs_symlink, write the data as SA attribute.
