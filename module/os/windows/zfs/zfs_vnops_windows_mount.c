@@ -1438,6 +1438,10 @@ zfs_windows_mount_impl(const char *name, char *value, size_t valuelen,
 		zmo_dcb->type = MOUNT_TYPE_DCB;
 		zmo_dcb->size = sizeof (mount_t);
 
+		/* PnP also reports a removal when a mount has failed. */
+		KeInitializeEvent((PRKEVENT)&zmo_dcb->volume_removed_event,
+		    SynchronizationEvent, FALSE);
+
 		// Wait until AddDevice is called.
 		KeInitializeEvent((PRKEVENT)&zmo_dcb->volume_adddevice_event,
 		    SynchronizationEvent, FALSE);
@@ -2766,8 +2770,7 @@ zfs_windows_unmount_impl(const char *datasetname)
 		vfs_busy(zmo, LK_UPGRADE);
 
 		// Get ready to wait for the volume removed notification
-		KeInitializeEvent((PRKEVENT)&zmo_dcb->volume_removed_event,
-		    SynchronizationEvent, FALSE);
+		KeClearEvent((PRKEVENT)&zmo_dcb->volume_removed_event);
 
 		if (zmo->root_file)
 			status = FsRtlNotifyVolumeEvent(zmo->root_file,
