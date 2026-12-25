@@ -51,10 +51,14 @@ struct emitdir_ptr {
 typedef struct emitdir_ptr emitdir_ptr_t;
 
 extern int zfs_remove(znode_t *dzp, char *name, cred_t *cr, int flags);
+extern int zfs_remove_obj(znode_t *dzp, char *name, uint64_t want_obj,
+	cred_t *cr, int flags);
 extern int zfs_mkdir(znode_t *dzp, char *dirname, vattr_t *vap,
 	znode_t **zpp, cred_t *cr, int flags, vsecattr_t *vsecp);
 extern int zfs_rmdir(znode_t *dzp, char *name, znode_t *cwd,
 	cred_t *cr, int flags);
+extern int zfs_rmdir_obj(znode_t *dzp, char *name, uint64_t want_obj,
+	znode_t *cwd, cred_t *cr, int flags);
 extern int zfs_setattr(znode_t *zp, vattr_t *vap, int flag, cred_t *cr);
 extern int zfs_rename(znode_t *sdzp, char *snm, znode_t *tdzp,
 	char *tnm, cred_t *cr, int flags, uint64_t rflags, vattr_t *wo_vap);

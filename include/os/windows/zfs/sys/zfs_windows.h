@@ -42,6 +42,7 @@ struct zfs_ccb {
 	uint64_t ea_index;		// EA list offset
 	uint64_t uio_offset;		// uio offset
 	uint32_t deleteonclose;		// Marked for deletion
+	boolean_t open_by_id;		// FILE_OPEN_BY_FILE_ID
 	uint32_t ContainsWildCards;	// searchname has wildcards
 
 	uint32_t z_name_len;		// name at open

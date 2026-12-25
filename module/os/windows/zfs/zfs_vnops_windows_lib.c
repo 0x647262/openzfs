@@ -3452,6 +3452,12 @@ zfs_setunlink_ex(FILE_OBJECT *fo, vnode_t *dvp, boolean_t deleteonclose,
 		goto out;
 	}
 
+	/* NTFS does not delete through a handle opened by file id. */
+	if (zccb != NULL && zccb->open_by_id) {
+		Status = STATUS_INVALID_PARAMETER;
+		goto out;
+	}
+
 	if (zfsvfs->z_rdonly || vfs_isrdonly(zfsvfs->z_vfs) ||
 	    !spa_writeable(dmu_objset_spa(zfsvfs->z_os))) {
 		Status = STATUS_MEDIA_WRITE_PROTECTED;
@@ -4704,6 +4710,19 @@ set_file_rename_information(PDEVICE_OBJECT DeviceObject, PIRP Irp,
 
 		if (zfs_build_path(zp, tdzp, &fccb->z_name_cache,
 		    &fccb->z_name_len, &fccb->z_name_offset) == 0) {
+
+			/*
+			 * That found the name by object id, and hard links
+			 * in one directory share it. Keep the name just made,
+			 * it is the one a delete on this handle removes.
+			 */
+			char *path = kmem_asprintf("%.*s%s",
+			    (int)fccb->z_name_offset, fccb->z_name_cache,
+			    remainder ? remainder : filename);
+			kmem_free(fccb->z_name_cache, fccb->z_name_len);
+			fccb->z_name_cache = path;
+			fccb->z_name_len = strlen(path) + 1;
+			fccb->z_name_rename = zp->z_name_renamed;
 
 			// Temporarily building parent path is a bit weak.
 			// Should we fetch it some other way?

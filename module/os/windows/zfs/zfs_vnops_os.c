@@ -733,6 +733,8 @@ out:
  *
  *	IN:	dzp	- znode of directory to remove entry from.
  *		name	- name of entry to remove.
+ *		want_obj - remove only if the entry still is this object,
+ *			  or ZFS_NO_OBJECT for whatever it names.
  *		cr	- credentials of caller.
  *		flags	- case flags.
  *
@@ -747,7 +749,8 @@ out:
 static uint64_t null_xattr = 0;
 
 int
-zfs_remove(znode_t *dzp, char *name, cred_t *cr, int flags)
+zfs_remove_obj(znode_t *dzp, char *name, uint64_t want_obj, cred_t *cr,
+    int flags)
 {
 	znode_t		*zp;
 	znode_t		*xzp;
@@ -795,6 +798,12 @@ top:
 			kmem_free(realnm.cn_nameptr, realnm.cn_namelen);
 		zfs_exit(zfsvfs, FTAG);
 		return (error);
+	}
+
+	/* Checked under the dirlock, so the entry can not change after. */
+	if (want_obj != ZFS_NO_OBJECT && zp->z_id != want_obj) {
+		error = SET_ERROR(ENOENT);
+		goto out;
 	}
 
 	if ((error = zfs_zaccess_delete(dzp, zp, cr))) {
@@ -961,6 +970,12 @@ out:
 
 	zfs_exit(zfsvfs, FTAG);
 	return (error);
+}
+
+int
+zfs_remove(znode_t *dzp, char *name, cred_t *cr, int flags)
+{
+	return (zfs_remove_obj(dzp, name, ZFS_NO_OBJECT, cr, flags));
 }
 
 /*
@@ -1172,6 +1187,8 @@ out:
  *
  *	IN:	dzp	- znode of directory to remove from.
  *		name	- name of directory to be removed.
+ *		want_obj - remove only if the entry still is this object,
+ *			  or ZFS_NO_OBJECT for whatever it names.
  *		cwd	- inode of current working directory.
  *		cr	- credentials of caller.
  *		flags	- case flags
@@ -1182,8 +1199,8 @@ out:
  *	dzp - ctime|mtime updated
  */
 int
-zfs_rmdir(znode_t *dzp, char *name, znode_t *cwd, cred_t *cr,
-    int flags)
+zfs_rmdir_obj(znode_t *dzp, char *name, uint64_t want_obj, znode_t *cwd,
+    cred_t *cr, int flags)
 {
 	znode_t		*zp;
 	zfsvfs_t	*zfsvfs = ZTOZSB(dzp);
@@ -1213,6 +1230,11 @@ top:
 	    NULL, NULL))) {
 		zfs_exit(zfsvfs, FTAG);
 		return (error);
+	}
+
+	if (want_obj != ZFS_NO_OBJECT && zp->z_id != want_obj) {
+		error = SET_ERROR(ENOENT);
+		goto out;
 	}
 
 	if ((error = zfs_zaccess_delete(dzp, zp, cr))) {
@@ -1291,6 +1313,13 @@ out:
 
 	zfs_exit(zfsvfs, FTAG);
 	return (error);
+}
+
+int
+zfs_rmdir(znode_t *dzp, char *name, znode_t *cwd, cred_t *cr,
+    int flags)
+{
+	return (zfs_rmdir_obj(dzp, name, ZFS_NO_OBJECT, cwd, cr, flags));
 }
 
 /*
