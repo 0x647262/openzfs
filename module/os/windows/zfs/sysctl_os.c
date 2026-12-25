@@ -530,6 +530,23 @@ sysctl_os_fini(void)
 
 }
 
+/*
+ * The number a setter was handed. It may be a REG_DWORD or a REG_QWORD, and
+ * older versions wrote the ashift limits as a REG_QWORD of 4 bytes.
+ */
+static int
+sysctl_os_number(const void *ptr, ULONG len, uint64_t *val)
+{
+	if (len == sizeof (uint64_t))
+		*val = *(const uint64_t *)ptr;
+	else if (len == sizeof (uint32_t))
+		*val = *(const uint32_t *)ptr;
+	else
+		return (SET_ERROR(EINVAL));
+
+	return (0);
+}
+
 int
 param_set_arc_max(ZFS_MODULE_PARAM_ARGS)
 {
@@ -793,7 +810,7 @@ param_set_deadman_ziotime(ZFS_MODULE_PARAM_ARGS)
 
 	zfs_deadman_ziotime_ms = val;
 
-	spa_set_deadman_ziotime(MSEC2NSEC(zfs_deadman_synctime_ms));
+	spa_set_deadman_ziotime(MSEC2NSEC(zfs_deadman_ziotime_ms));
 
 	return (0);
 }
@@ -854,14 +871,16 @@ param_set_min_auto_ashift(ZFS_MODULE_PARAM_ARGS)
 {
 	uint64_t val;
 
-	*type = ZT_TYPE_U64;
+	*type = ZT_TYPE_UINT;
 
-	*ptr = &zfs_vdev_min_auto_ashift;
-	*len = sizeof (zfs_vdev_min_auto_ashift);
+	if (set == B_FALSE) {
+		*ptr = &zfs_vdev_min_auto_ashift;
+		*len = sizeof (zfs_vdev_min_auto_ashift);
+		return (0);
+	}
 
-	val = zfs_vdev_min_auto_ashift;
-
-	if (val < ASHIFT_MIN || val > zfs_vdev_max_auto_ashift)
+	if (sysctl_os_number(*ptr, *len, &val) != 0 ||
+	    val < ASHIFT_MIN || val > zfs_vdev_max_auto_ashift)
 		return (SET_ERROR(EINVAL));
 
 	zfs_vdev_min_auto_ashift = val;
@@ -874,14 +893,16 @@ param_set_max_auto_ashift(ZFS_MODULE_PARAM_ARGS)
 {
 	uint64_t val;
 
-	*type = ZT_TYPE_U64;
+	*type = ZT_TYPE_UINT;
 
-	*ptr = &zfs_vdev_max_auto_ashift;
-	*len = sizeof (zfs_vdev_max_auto_ashift);
+	if (set == B_FALSE) {
+		*ptr = &zfs_vdev_max_auto_ashift;
+		*len = sizeof (zfs_vdev_max_auto_ashift);
+		return (0);
+	}
 
-	val = zfs_vdev_max_auto_ashift;
-
-	if (val > ASHIFT_MAX || val < zfs_vdev_min_auto_ashift)
+	if (sysctl_os_number(*ptr, *len, &val) != 0 ||
+	    val > ASHIFT_MAX || val < zfs_vdev_min_auto_ashift)
 		return (SET_ERROR(EINVAL));
 
 	zfs_vdev_max_auto_ashift = val;
@@ -917,9 +938,20 @@ param_set_slop_shift(ZFS_MODULE_PARAM_ARGS)
 int
 param_set_multihost_interval(ZFS_MODULE_PARAM_ARGS)
 {
-	*ptr = zt->zt_ptr;
-	*len = sizeof (uint64_t);
+	uint64_t val;
+
 	*type = ZT_TYPE_U64;
+
+	if (set == B_FALSE) {
+		*ptr = zt->zt_ptr;
+		*len = sizeof (uint64_t);
+		return (0);
+	}
+
+	if (sysctl_os_number(*ptr, *len, &val) != 0)
+		return (SET_ERROR(EINVAL));
+
+	*(uint64_t *)zt->zt_ptr = val;
 
 	if (spa_mode_global != SPA_MODE_UNINIT)
 		mmp_signal_all_threads();
