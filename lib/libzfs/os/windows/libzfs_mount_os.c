@@ -20,6 +20,7 @@
  * Copyright 2018 OmniOS Community Edition (OmniOSce) Association.
  */
 
+#include <ctype.h>
 #include <Shlobj.h>
 #include <winioctl.h>
 
@@ -62,6 +63,83 @@ ZFSCreateEvent(char *name)
 }
 
 /*
+ * Where dir, the mountpoint of zhp, is in Windows: below the nearest mounted
+ * ancestor whose mountpoint holds it, at the path that ancestor is really
+ * mounted on. Its drive letter does not say that, an ancestor mounted on a
+ * directory has one too. A mountpoint outside every ancestor goes on the drive
+ * of the nearest mounted one, or C: if there is none.
+ */
+static void
+windows_mount_path(zfs_handle_t *zhp, const char *dir, char *path,
+    size_t pathlen)
+{
+	char name[ZFS_MAX_DATASET_NAME_LEN];
+	char drive = '\0';
+	char *slash;
+
+	(void) strlcpy(name, zfs_get_name(zhp), sizeof (name));
+
+	while ((slash = strrchr(name, '/')) != NULL) {
+		struct mnttab entry;
+		char at[MAXPATHLEN];
+		char mountpoint[ZFS_MAXPROPLEN];
+		zfs_handle_t *pzhp;
+		int retry;
+
+		*slash = '\0';
+
+		/* The pool's drive letter might take a bit to settle. */
+		retry = strchr(name, '/') == NULL ? 10 : 0;
+		while (libzfs_mnttab_find(zhp->zfs_hdl, name, &entry) != 0 ||
+		    !isalpha((unsigned char)entry.mnt_mountp[0]) ||
+		    entry.mnt_mountp[1] != ':') {
+			if (retry-- == 0) {
+				entry.mnt_mountp = NULL;
+				break;
+			}
+			Sleep(250);
+		}
+		if (entry.mnt_mountp == NULL)
+			continue;
+
+		/* "D:/a/" or, with more than one path, "D:/a/E:/" */
+		(void) strlcpy(at, entry.mnt_mountp, sizeof (at));
+		char *second = strchr(&at[2], ':');
+		if (second != NULL)
+			second[-1] = '\0';
+		size_t len = strlen(at);
+		while (len > 2 && at[len - 1] == '/')
+			at[--len] = '\0';
+		if (drive == '\0')
+			drive = at[0];
+
+		pzhp = make_dataset_handle(zhp->zfs_hdl, name);
+		if (pzhp == NULL)
+			continue;
+		if (zfs_prop_get(pzhp, ZFS_PROP_MOUNTPOINT, mountpoint,
+		    sizeof (mountpoint), NULL, NULL, 0, B_FALSE) != 0)
+			mountpoint[0] = '\0';
+		zfs_close(pzhp);
+
+		len = strlen(mountpoint);
+		if (len > 0 && mountpoint[len - 1] == '/')
+			len--;
+		if (mountpoint[0] != '/' || strncmp(dir, mountpoint, len) != 0)
+			continue;
+		if (dir[len] == '/') {
+			(void) snprintf(path, pathlen, "\\??\\%s%s", at,
+			    &dir[len]);
+			return;
+		}
+		if (dir[len] == '\0')
+			break;
+	}
+
+	(void) snprintf(path, pathlen, "\\??\\%c:%s",
+	    drive == '\0' ? 'c' : drive, dir);
+}
+
+/*
  * if (zmount(zhp, zfs_get_name(zhp), mountpoint, MS_OPTIONSTR | flags,
  * MNTTYPE_ZFS, NULL, 0, mntopts, sizeof (mntopts)) != 0) {
  */
@@ -72,6 +150,8 @@ do_mount(zfs_handle_t *zhp, const char *dir, const char *optptr, int mflag)
 	int ispool = 0;
 	char driveletter[100] = "off";
 	int hasprop = 0;
+	/* "c:\a\b" when mounting on a directory */
+	char path[MAXPATHLEN] = "";
 
 	/* Linux remounts to set atime etc. */
 	if (strstr(optptr, MNTOPT_REMOUNT) != NULL)
@@ -130,124 +210,24 @@ do_mount(zfs_handle_t *zhp, const char *dir, const char *optptr, int mflag)
 			snprintf(zc.zc_value, sizeof (zc.zc_value), "\\??\\%c:",
 			    tolower(driveletter[0]));
 		} else {
+			/* We are to mount with path. */
+			windows_mount_path(zhp, dir, zc.zc_value,
+			    sizeof (zc.zc_value));
+
 			/*
-			 * We are to mount with path. Attempt to find parent
-			 * driveletter, if any. Otherwise assume c:/
-			 *
-			 * dir has the full mountpoint "/hello/world/visitor"
-			 * walk parents to find driveletter
+			 * The driver creates only the last directory, so make
+			 * those above it here. A failure shows after the
+			 * mount. The ANSI calls are on purpose: the
+			 * driver reads these bytes in the ANSI code page too.
 			 */
-			driveletter[0] = 'c';
-
-			boolean_t stop_loop = FALSE;
-
-			// Get parent
-			char parent[ZFS_MAX_DATASET_NAME_LEN] = "";
-			zfs_parent_name(zhp, parent, sizeof (parent));
-			char parent_mountpoint[ZFS_MAXPROPLEN];
-
-			do {
-
-				// Open parent
-				char mtpt_prop[ZFS_MAXPROPLEN];
-				zfs_handle_t *pzhp = NULL;
-
-				pzhp = make_dataset_handle(zhp->zfs_hdl,
-				    parent);
-				if (!pzhp) {
-					fprintf(stderr,
-					    "Unable to open parent '%s'\r\n",
-					    parent);
-					break;
-				}
-
-				// Check if it has driveletter, we fetch it from
-				// mounts, since we might not know which it got.
-				// Or if we are the pool
-				ret = zfs_prop_get(pzhp, ZFS_PROP_DRIVELETTER,
-				    driveletter, sizeof (driveletter), NULL,
-				    NULL, 0, B_FALSE);
-				if (!ret &&
-				    strncmp("-", driveletter,
-				    sizeof (driveletter)) == 0) {
-
-					if (strcmp(
-					    zpool_get_name(pzhp->zpool_hdl),
-					    zfs_get_name(pzhp)) != 0)
-						ret = ENOENT;
-				}
-
-				if (ret == 0) {
-					// Fetch driveletter
-					int missing;
-					struct mnttab entry = { 0 };
-
-					memset(&entry, 0,
-					    sizeof (entry));
-
-					// Might take a bit to settle to a
-					// driveletter
-					int retry = 0;
-				do {
-					missing = libzfs_mnttab_find(
-					    zhp->zfs_hdl,
-					    parent,
-					    &entry);
-
-					if (!missing &&
-					    (entry.mnt_mountp[1] == ':'))
-						driveletter[0] =
-						    entry.mnt_mountp[0];
-
-					if (toupper(driveletter[0]) >= 'A' &&
-					    toupper(driveletter[0]) <= 'Z')
-						break;
-					Sleep(250);
-#ifdef DEBUG
-					fprintf(stderr,
-					    "waiting, looping\r\n");
-#endif
-				} while (retry++ < 10);
-
-					zfs_prop_get(pzhp,
-					    ZFS_PROP_MOUNTPOINT,
-					    parent_mountpoint,
-					    sizeof (parent_mountpoint),
-					    NULL, NULL, 0,
-					    B_FALSE);
-
-					stop_loop = TRUE;
-				}
-
-				// Don't eat the parent name if we are stopping
-				if (!stop_loop &&
-				    zfs_parent_name(pzhp, parent,
-				    sizeof (parent)))
-					stop_loop = TRUE;
-				zfs_close(pzhp);
-
-			} while (!stop_loop);
-#ifdef DEBUG
-			fprintf(stderr,
-			    "Ultimate parent '%s' with driveletter %c:, "
-			    "subtract mountpoint '%s'\r\n",
-			    parent, driveletter[0], parent_mountpoint);
-#endif
-			char *remaining_path;
-			int skip;
-			remaining_path = dir;
-			skip = strlen(parent_mountpoint);
-			if (skip < strlen(dir) &&
-			    strncmp(dir, parent_mountpoint, skip) == 0)
-				remaining_path = &dir[skip];
-#ifdef DEBUG
-			fprintf(stderr, "Skipping %d ('%s') of '%s' -> '%s'\n",
-			    skip, parent_mountpoint, dir, remaining_path);
-#endif
-			snprintf(zc.zc_value, sizeof (zc.zc_value),
-			    "\\??\\%c:%s",
-			    driveletter[0], remaining_path);
-
+			(void) strlcpy(path, zc.zc_value + strlen("\\??\\"),
+			    sizeof (path));
+			char *slash = strrchr(path, '/');
+			if (slash != NULL && slash - path > 2) {
+				*slash = '\0';
+				(void) mkdirp(path, 0755);
+				*slash = '/';
+			}
 		} // has driveletter prop
 
 	} else {
@@ -296,6 +276,17 @@ do_mount(zfs_handle_t *zhp, const char *dir, const char *optptr, int mflag)
 		fprintf(stderr, "kernel said wait is over %d\n", waitResult);
 		fflush(stderr);
 #endif
+
+		/* The mount succeeds even if the directory was not made. */
+		if (path[0] != '\0') {
+			DWORD attr = GetFileAttributesA(path);
+
+			if (attr == INVALID_FILE_ATTRIBUTES ||
+			    (attr & FILE_ATTRIBUTE_REPARSE_POINT) == 0)
+				fprintf(stderr, "'%s' is mounted, but '%s' "
+				    "could not be created to reach it\r\n",
+				    zhp->zfs_name, path);
+		}
 
 		/*
 		 * Tell Explorer we have a new drive
