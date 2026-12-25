@@ -532,6 +532,8 @@ int vnode_get_reparse_point(struct vnode *vp, REPARSE_DATA_BUFFER **rpp,
 #define	LOOKUP_XATTR		0x2
 /* suppress ctldir snapshot auto-mount for attribute-only opens */
 #define	LOOKUP_NO_AUTOMOUNT	0x4
+/* return a final directory as vp in its parent, do not descend into it */
+#define	LOOKUP_PARENT		0x8
 
 int vflush(struct mount *mp, struct vnode *skipvp, int flags);
 void vnode_purge_ccmgr_vnodes(struct mount *mp);

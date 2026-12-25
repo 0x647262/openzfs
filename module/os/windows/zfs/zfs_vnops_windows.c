@@ -1360,7 +1360,9 @@ zfs_find_dvp_vp(zfsvfs_t *zfsvfs, char *filename, int finalpartmaynotexist,
 			return (STATUS_REPARSE);
 		}
 
-		if (vp && vnode_isdir(vp)) {
+		boolean_t last = (brkt == NULL || *brkt == 0);
+		if (vp && vnode_isdir(vp) &&
+		    !(last && (flags & LOOKUP_PARENT))) {
 			// Not reparse
 			VN_RELE(dvp);
 			dvp = vp;
@@ -1861,7 +1863,9 @@ zfs_vnop_lookup_impl(PIRP Irp, PIO_STACK_LOCATION IrpSp, mount_t *zmo,
 			error = zfs_find_dvp_vp(zfsvfs, filename,
 			    (CreateFile || OpenTargetDirectory),
 			    (CreateDisposition == FILE_CREATE),
-			    &finalname, &dvp, &vp, flags, Options, cr);
+			    &finalname, &dvp, &vp,
+			    OpenTargetDirectory ? flags | LOOKUP_PARENT : flags,
+			    Options, cr);
 
 		}
 

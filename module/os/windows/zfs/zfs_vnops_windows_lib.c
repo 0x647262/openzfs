@@ -4195,6 +4195,32 @@ zfs_truncate_open_file(PDEVICE_OBJECT DeviceObject, PFILE_OBJECT FileObject,
 	    end_of_file, B_FALSE, B_FALSE, allocation_size));
 }
 
+/* Ex flag bit, not defined for the _WIN32_WINNT we build with. */
+#define	ZFS_EX_REPLACE_IF_EXISTS	0x01
+
+/*
+ * flags is the first byte of a rename or link request: ReplaceIfExists,
+ * or with the Ex classes the low byte of Flags, which lies there.
+ */
+static boolean_t
+zfs_replace_if_exists(boolean_t ex, UCHAR flags)
+{
+	return ((ex ? flags & ZFS_EX_REPLACE_IF_EXISTS : flags) != 0);
+}
+
+#define	ZFS_EX_POSIX_SEMANTICS		0x02
+
+/* The status NTFS gives for a rename or link onto a directory. */
+static NTSTATUS
+zfs_onto_directory_status(boolean_t ex, UCHAR flags)
+{
+	if (!zfs_replace_if_exists(ex, flags))
+		return (STATUS_OBJECT_NAME_COLLISION);
+	if (ex && (flags & ZFS_EX_POSIX_SEMANTICS))
+		return (STATUS_FILE_IS_A_DIRECTORY);
+	return (STATUS_ACCESS_DENIED);
+}
+
 // create hardlink by calling zfs_create
 NTSTATUS
 set_file_link_information(PDEVICE_OBJECT DeviceObject, PIRP Irp,
@@ -4305,7 +4331,7 @@ set_file_link_information(PDEVICE_OBJECT DeviceObject, PIRP Irp,
 		filename = &filename[6];
 
 	error = zfs_find_dvp_vp(zfsvfs, filename, 1, 0, &remainder, &tdvp,
-	    &tvp, 0, 0, fccb != NULL ? &fccb->cred : NULL);
+	    &tvp, LOOKUP_PARENT, 0, fccb != NULL ? &fccb->cred : NULL);
 	if (error) {
 		if (RootFileObject)
 			ObDereferenceObject(RootFileObject);
@@ -4350,9 +4376,15 @@ set_file_link_information(PDEVICE_OBJECT DeviceObject, PIRP Irp,
 	else
 #endif
 		replace = link->ReplaceIfExists;
+
+	/* No name left to link means the path is the volume root. */
+	if (remainder == NULL || (tvp != NULL && vnode_isdir(tvp))) {
+		error = zfs_onto_directory_status(ExVariant,
+		    link->ReplaceIfExists);
+		goto out;
+	}
 	error = zfs_link(VTOZ(tdvp), VTOZ(fvp),
-	    remainder ? remainder : filename, NULL,
-	    replace ? FLINKREPLACE : 0);
+	    remainder, NULL, replace ? FLINKREPLACE : 0);
 
 	if (error == 0) {
 
@@ -4529,7 +4561,7 @@ set_file_rename_information(PDEVICE_OBJECT DeviceObject, PIRP Irp,
 		VN_HOLD(tdvp);
 
 		error = zfs_find_dvp_vp(zfsvfs, filename, 1, 0, &remainder,
-		    &tdvp, &tvp, 0, 0, &fccb->cred);
+		    &tdvp, &tvp, LOOKUP_PARENT, 0, &fccb->cred);
 
 		dFileObject = NULL; // Dont ObDereference later
 
@@ -4653,6 +4685,16 @@ set_file_rename_information(PDEVICE_OBJECT DeviceObject, PIRP Irp,
 		goto out;
 	}
 #endif
+	if (tvp && !same_file && vnode_isdir(tvp)) {
+		error = zfs_onto_directory_status(ExVariant,
+		    ren->ReplaceIfExists);
+		/*
+		 * With POSIX semantics a directory may replace one, and
+		 * zfs_rename() refuses a non-empty target.
+		 */
+		if (error != STATUS_FILE_IS_A_DIRECTORY || !vnode_isdir(fvp))
+			goto out;
+	}
 	// May not rename over a file that is mmapped.
 	if (tvp && !same_file &&
 	    !MmFlushImageSection(&tvp->SectionObjectPointers,
