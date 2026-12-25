@@ -3812,9 +3812,6 @@ set_file_basic_information(PDEVICE_OBJECT DeviceObject, PIRP Irp,
 		}
 
 		if (fbi->LastAccessTime.QuadPart > 0) {
-			TIME_WINDOWS_TO_UNIX(
-			    fbi->LastAccessTime.QuadPart,
-			    zp->z_atime);
 			NotifyFilter |= FILE_NOTIFY_CHANGE_LAST_ACCESS;
 			changed = TRUE;
 		}
@@ -3835,14 +3832,31 @@ set_file_basic_information(PDEVICE_OBJECT DeviceObject, PIRP Irp,
 			changed = TRUE;
 		}
 
-		if (changed) {
-			Status = zfs_setattr(zp, vap, 0, NULL);
+		Status = STATUS_SUCCESS;
 
-			/* Unfortunately, ZFS turns on ARCHIVE sometimes */
-			if (!(fbi->FileAttributes & FILE_ATTRIBUTE_ARCHIVE) &&
-			    (zccb->user_set_change_time ||
-			    zccb->user_set_write_time))
-				zp->z_pflags &= ~ZFS_ARCHIVE;
+		if (changed) {
+			int error = zfs_setattr(zp, vap, 0, NULL);
+
+			if (error != 0) {
+				Status = zfs_error_to_ntstatus(error);
+				NotifyFilter = 0;
+			} else {
+				/* atime is not part of vap, set it here */
+				if (fbi->LastAccessTime.QuadPart > 0)
+					TIME_WINDOWS_TO_UNIX(
+					    fbi->LastAccessTime.QuadPart,
+					    zp->z_atime);
+
+				/*
+				 * Unfortunately, ZFS turns on ARCHIVE
+				 * sometimes
+				 */
+				if (!(fbi->FileAttributes &
+				    FILE_ATTRIBUTE_ARCHIVE) &&
+				    (zccb->user_set_change_time ||
+				    zccb->user_set_write_time))
+					zp->z_pflags &= ~ZFS_ARCHIVE;
+			}
 		}
 
 		if (NotifyFilter != 0) {
@@ -3853,7 +3867,6 @@ set_file_basic_information(PDEVICE_OBJECT DeviceObject, PIRP Irp,
 		}
 
 		VN_RELE(vp);
-		Status = STATUS_SUCCESS;
 	}
 
 	return (Status);
@@ -7561,7 +7574,7 @@ fsctl_set_zero_data(PDEVICE_OBJECT DeviceObject, PIRP Irp,
 		goto end;
 	}
 
-	Status = zfs_freesp(zp, fzdi->FileOffset.QuadPart,
+	int error = zfs_freesp(zp, fzdi->FileOffset.QuadPart,
 	    fzdi->BeyondFinalZero.QuadPart - fzdi->FileOffset.QuadPart,
 	    O_RDWR, TRUE);
 
@@ -7569,6 +7582,12 @@ fsctl_set_zero_data(PDEVICE_OBJECT DeviceObject, PIRP Irp,
 	    &fzdi->FileOffset,
 	    (ULONG)(fzdi->BeyondFinalZero.QuadPart - fzdi->FileOffset.QuadPart),
 	    FALSE);
+
+	/* A failed zfs_freesp() may have freed blocks, so purge first. */
+	if (error != 0) {
+		Status = zfs_error_to_ntstatus(error);
+		goto end;
+	}
 
 	/*
 	 * Pages that a user mapping holds cannot be purged, and would keep
