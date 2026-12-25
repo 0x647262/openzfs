@@ -304,7 +304,12 @@ vfs_has_mount(const char *rpath)
 	for (node = list_head(&mount_list);
 	    node;
 	    node = list_next(&mount_list, node)) {
+		/*
+		 * Not a mountpoint until the mount has completed: the mount
+		 * worker still replaces whatever is at that path.
+		 */
 		if (rpath && node->mounted_on &&
+		    KeReadStateEvent((PRKEVENT)&node->volume_mounted_event) &&
 		    strcmp(rpath, node->mounted_on) == 0) {
 			mutex_exit(&mount_list_lock);
 			return (node);

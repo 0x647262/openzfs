@@ -941,6 +941,13 @@ zfs_release_userland(mount_t *dcb)
 	    L"\\BaseNamedObjects\\MountComplete_{%wZ}",
 	    &dcb->name);
 
+	/*
+	 * The mount is complete and dcb is not used below: from here on an
+	 * unmount may free the devices.
+	 */
+	KeSetEvent((PRKEVENT)&dcb->volume_mounted_event,
+	    SEMAPHORE_INCREMENT, FALSE);
+
 	InitializeObjectAttributes(&objAttributes,
 	    &eventName, OBJ_KERNEL_HANDLE, NULL, NULL);
 
@@ -987,17 +994,8 @@ NotifyMountMgr_impl(void *arg)
 	InitializeObjectAttributes(&poa,
 	    &dcb->mountpoint, OBJ_KERNEL_HANDLE, NULL, NULL);
 
-	/*
-	 * Temporarily remove from mount list so the reparse-point
-	 * delete/create path does not hit the has_mountpoint() guard.
-	 */
-	boolean_t is = vfs_mount_member(dcb);
-	if (is)
-		vfs_mount_remove(dcb);
 	status = CreateReparsePoint(&poa, &volStr,
 	    &emptyStr);
-	if (is)
-		vfs_mount_add(dcb);
 
 	if (!NT_SUCCESS(status))
 		dprintf("CreateReparsePoint failed %lx\n", status);
@@ -1373,7 +1371,7 @@ zfs_windows_mount_impl(const char *name, char *value, size_t valuelen,
 
 		// Get ready to wait for the volume mounted notification
 		KeInitializeEvent((PRKEVENT)&zmo_dcb->volume_mounted_event,
-		    SynchronizationEvent, FALSE);
+		    NotificationEvent, FALSE);
 
 		zfs_vfs_uuid_gen(name, zmo_dcb->rawuuid);
 
@@ -2204,8 +2202,9 @@ zfs_boot_mount(PIRP Irp, PDEVICE_OBJECT DeviceToMount,
 	    SynchronizationEvent, FALSE);
 	KeInitializeEvent((PRKEVENT)&dcb->volume_adddevice_event,
 	    SynchronizationEvent, FALSE);
+	/* A borrowed volume has no mount worker to wait for. */
 	KeInitializeEvent((PRKEVENT)&dcb->volume_mounted_event,
-	    SynchronizationEvent, FALSE);
+	    NotificationEvent, TRUE);
 
 	zfs_vfs_uuid_gen(dsname, dcb->rawuuid);
 	zfs_vfs_uuid_unparse(dcb->rawuuid, uuid_a);
@@ -2601,6 +2600,32 @@ zfs_remove_folder_mountpoint(mount_t *zmo, mount_t *zmo_dcb)
 	    &zmo_dcb->MountMgr_name, B_FALSE);
 }
 
+/*
+ * getzfsvfs() for unmount: only once the mount has completed, as the mount
+ * worker uses the devices until then, and a stalled pool can keep it there.
+ * Wait with no reference held, the worker may need the vfs lock.
+ */
+static int
+getzfsvfs_mounted(const char *datasetname, zfsvfs_t **zfvp)
+{
+	for (int i = 0; ; i++) {
+		int error = getzfsvfs(datasetname, zfvp);
+		if (error != 0)
+			return (error);
+
+		/* The file system can be looked up before it has a parent. */
+		mount_t *dcb = (*zfvp)->z_vfs->parent_device;
+		if (dcb != NULL &&
+		    KeReadStateEvent((PRKEVENT)&dcb->volume_mounted_event))
+			return (0);
+
+		vfs_unbusy((*zfvp)->z_vfs);
+		if (i == 100)
+			return (SET_ERROR(EBUSY));
+		delay(hz / 10);
+	}
+}
+
 int
 zfs_windows_unmount_impl(const char *datasetname)
 {
@@ -2611,7 +2636,7 @@ zfs_windows_unmount_impl(const char *datasetname)
 	int error = EBUSY;
 	ZFS_DRIVER_EXTENSION(WIN_DriverObject, DriverExtension);
 
-	if (getzfsvfs(datasetname, &zfsvfs) == 0) {
+	if (getzfsvfs_mounted(datasetname, &zfsvfs) == 0) {
 
 		zmo = zfsvfs->z_vfs;
 		NTSTATUS ntstatus;
