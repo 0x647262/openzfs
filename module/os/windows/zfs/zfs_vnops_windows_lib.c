@@ -696,7 +696,7 @@ zfs_getwinflags(uint64_t zflags, boolean_t isdir)
 /*
  * Called when a request to change FileAttributes. So we
  * need to populate "vap" with the information changes
- * before calling zfs_setattr().
+ * before calling zfs_setattr(). The caller runs xva_init().
  */
 int
 zfs_setwinflags_xva(znode_t *zp, uint32_t win_flags, xvattr_t *xva)
@@ -710,7 +710,6 @@ zfs_setwinflags_xva(znode_t *zp, uint32_t win_flags, xvattr_t *xva)
 
 	win_flags &= ~FILE_ATTRIBUTE_NORMAL;
 
-	xva_init(xva);
 	xoap = xva_getxoptattr(xva);
 
 #define	FLAG_CHANGE(zflag, wflag, xflag, xfield) do {	\
@@ -3717,6 +3716,13 @@ set_file_basic_information(PDEVICE_OBJECT DeviceObject, PIRP Irp,
 		xvattr_t xva = { 0 };
 		vattr_t *vap = &xva.xva_vattr;
 
+		/*
+		 * Before any field is filled in. Time-only changes stay
+		 * without ATTR_XVATTR, which old pool versions refuse.
+		 */
+		if (fbi->FileAttributes != 0)
+			xva_init(&xva);
+
 		if ((fbi->FileAttributes & FILE_ATTRIBUTE_DIRECTORY) &&
 		    !vnode_isdir(vp)) {
 			VN_RELE(vp);
@@ -3826,11 +3832,9 @@ set_file_basic_information(PDEVICE_OBJECT DeviceObject, PIRP Irp,
 				vap->va_active |= ATTR_CTIME;
 			}
 
-			// Changes vap from vattr into xvattr.
 			zfs_setwinflags_xva(VTOZ(vp),
 			    fbi->FileAttributes, &xva);
 
-			vap->va_active |= ATTR_MODE;
 			NotifyFilter |= FILE_NOTIFY_CHANGE_ATTRIBUTES;
 			changed = TRUE;
 		}

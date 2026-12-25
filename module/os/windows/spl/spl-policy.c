@@ -12,6 +12,7 @@
 #include <sys/cred.h>
 #include <sys/policy.h>
 #include <sys/priv.h>
+#include <sys/xvattr.h>
 
 int
 spl_priv_check_cred(const cred_t *cred, int priv, int flags)
@@ -83,6 +84,7 @@ secpolicy_vnode_setattr(cred_t *cr, struct vnode *vp, vattr_t *vap,
     int unlocked_access(void *, int, cred_t *),
     void *node)
 {
+	xvattr_t *xvap = (xvattr_t *)vap;	/* only if ATTR_XVATTR */
 	int mask = vap->va_mask;
 	int error;
 
@@ -123,6 +125,15 @@ secpolicy_vnode_setattr(cred_t *cr, struct vnode *vp, vattr_t *vap,
 		}
 	}
 	if (mask & (ATTR_ATIME | ATTR_MTIME)) {
+		error = secpolicy_vnode_setdac(vp, cr, ovap->va_uid);
+		if (error)
+			return (error);
+	}
+	/* DOS attributes: without write_attributes, owner or admin only. */
+	if (XVA_ISSET_REQ(xvap, XAT_READONLY) ||
+	    XVA_ISSET_REQ(xvap, XAT_HIDDEN) ||
+	    XVA_ISSET_REQ(xvap, XAT_SYSTEM) ||
+	    XVA_ISSET_REQ(xvap, XAT_ARCHIVE)) {
 		error = secpolicy_vnode_setdac(vp, cr, ovap->va_uid);
 		if (error)
 			return (error);

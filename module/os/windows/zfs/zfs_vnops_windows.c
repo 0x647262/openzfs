@@ -1499,6 +1499,9 @@ zfs_vnop_lookup_impl(PIRP Irp, PIO_STACK_LOCATION IrpSp, mount_t *zmo,
 	vattr_t *vap = &xvap->xva_vattr;
 	boolean_t return_break_in_progress = B_FALSE; // oplock special case
 
+	/* Each EAGAIN pass starts with an empty attribute request. */
+	xva_init(xvap);
+
 	if (zfsvfs == NULL)
 		return (STATUS_OBJECT_PATH_NOT_FOUND);
 
