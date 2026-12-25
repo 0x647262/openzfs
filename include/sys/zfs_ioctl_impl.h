@@ -78,6 +78,7 @@ void zfs_ioctl_register_legacy(zfs_ioc_t ioc, zfs_ioc_legacy_func_t *func,
 uint64_t zfs_max_nvlist_src_size_os(void);
 void zfs_ioctl_update_mount_cache(const char *dsname);
 void zfs_ioctl_init_os(void);
+int zfs_ioctl_flush_os(const char *fsname);
 
 boolean_t zfs_vfs_held(zfsvfs_t *);
 int zfs_vfs_ref(zfsvfs_t **);

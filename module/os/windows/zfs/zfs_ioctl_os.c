@@ -156,8 +156,9 @@ zfs_vfs_ref(zfsvfs_t **zfvp)
 
 	error = vfs_busy((*zfvp)->z_vfs, LK_NOWAIT);
 	if (error != 0) {
+		/* Mounted, but a mount or unmount holds vfs_main_lock. */
 		*zfvp = NULL;
-		error = SET_ERROR(ESRCH);
+		error = SET_ERROR(EBUSY);
 	}
 	return (error);
 }
@@ -1505,6 +1506,35 @@ zfsdev_detach(void)
 	icp_fini();
 	zcommon_fini();
 
+}
+
+/*
+ * Before a snapshot, write what Windows still caches of a mounted file
+ * system into the DMU. One that is not mounted has nothing cached.
+ */
+int
+zfs_ioctl_flush_os(const char *fsname)
+{
+	zfsvfs_t *zfsvfs;
+	int error;
+
+	/* Wait up to five seconds for a mount or unmount to finish. */
+	for (int tries = 0; ; tries++) {
+		error = getzfsvfs(fsname, &zfsvfs);
+		if (error != EBUSY || tries == 50)
+			break;
+		delay(MSEC_TO_TICK(100));
+	}
+	if (error == EBUSY)
+		return (error);
+	if (error != 0)
+		return (0);
+
+	/* The vfs reference holds off unmount; no ZFS lock is taken. */
+	error = vnode_flush_mount(zfsvfs->z_vfs);
+	zfs_vfs_rele(zfsvfs);
+
+	return (error);
 }
 
 /* Update the VFS's cache of mountpoint properties */

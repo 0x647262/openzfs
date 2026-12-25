@@ -535,6 +535,8 @@ int vnode_get_reparse_point(struct vnode *vp, REPARSE_DATA_BUFFER **rpp,
 
 int vflush(struct mount *mp, struct vnode *skipvp, int flags);
 void vnode_purge_ccmgr_vnodes(struct mount *mp);
+int vnode_iterate(struct mount *mp, int (*func)(struct vnode *));
+int vnode_flush_mount(struct mount *mp);
 int vnode_fileobject_add(vnode_t *vp, void *fo);
 int vnode_fileobject_remove(vnode_t *vp, void *fo);
 int vnode_fileobject_empty(vnode_t *vp, int locked);

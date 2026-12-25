@@ -4266,6 +4266,14 @@ zfs_ioc_snapshot(const char *poolname, nvlist_t *innvl, nvlist_t *outnvl)
 				return (SET_ERROR(EXDEV));
 			}
 		}
+
+#ifdef _WIN32
+		*cp = '\0';
+		error = zfs_ioctl_flush_os(name);
+		*cp = '@';
+		if (error != 0)
+			return (error);
+#endif
 	}
 
 	error = dsl_dataset_snapshot(snaps, props, outnvl);
@@ -7077,8 +7085,13 @@ zfs_ioc_tmp_snapshot(zfs_cmd_t *zc)
 	    (u_longlong_t)ddi_get_lbolt64());
 	hold_name = kmem_asprintf("%%%s", zc->zc_value);
 
-	int error = dsl_dataset_snapshot_tmp(zc->zc_name, snap_name, minor,
-	    hold_name);
+	int error = 0;
+#ifdef _WIN32
+	error = zfs_ioctl_flush_os(zc->zc_name);
+#endif
+	if (error == 0)
+		error = dsl_dataset_snapshot_tmp(zc->zc_name, snap_name, minor,
+		    hold_name);
 	if (error == 0)
 		(void) strlcpy(zc->zc_value, snap_name,
 		    sizeof (zc->zc_value));
